@@ -92,7 +92,8 @@
     "backup": "Backup",
     "sessions": "Sessies",
     "certificates": "Certificaten",
-    "signOut": "Uitloggen"
+    "signOut": "Uitloggen",
+    "vpn": "VPN"
   },
   "launch": {
     "homeDirectory": "Home-map",
@@ -129,7 +130,33 @@
     "sessionStarting": "De sessie start — hij wordt geopend zodra hij klaar is.",
     "sessionReady": "De sessie is klaar.",
     "sessionReadyOpenFromList": "De sessie is klaar — open hem uit de sessielijst.",
-    "popupBlocked": "Sessie gestart — de browser blokkeerde het nieuwe tabblad. Open het via de gemarkeerde regel in de sessielijst."
+    "popupBlocked": "Sessie gestart — de browser blokkeerde het nieuwe tabblad. Open het via de gemarkeerde regel in de sessielijst.",
+    "useMyVpn": "Mijn VPN gebruiken",
+    "vpnNotConfigured": "Er is nog geen VPN geconfigureerd. Voeg er een toe om via je eigen WireGuard-tunnel te starten.",
+    "addVpn": "Een VPN toevoegen"
+  },
+  "vpn": {
+    "title": "VPN",
+    "subtitle": "Gebruik je eigen WireGuard-tunnel. Plak een .conf of vul de velden in. Je privésleutel wordt alleen op de server bewaard en gemonteerd in je sessies — hij komt nooit in de interface of de sessielijst voor.",
+    "configuredAs": "Geconfigureerd: {label}",
+    "keyStored": "Er is een privésleutel bewaard.",
+    "noKey": "Er is nog geen privésleutel bewaard.",
+    "label": "Label (optioneel)",
+    "orPasteConf": "Of plak een WireGuard .conf",
+    "confHint": "Als je een .conf plakt, wordt deze zo gebruikt en worden de velden hieronder genegeerd.",
+    "endpoint": "Endpoint",
+    "peerKey": "Openbare sleutel van peer",
+    "allowedIps": "Toegestane IP's",
+    "address": "Interface-adres (optioneel)",
+    "privateKey": "Privésleutel (alleen bij toevoegen of rotatie)",
+    "privateKeyHint": "Laat leeg om de momenteel bewaarde sleutel te behouden.",
+    "keyRequired": "Een privésleutel is vereist — plak een .conf die deze bevat of voer hem hieronder in.",
+    "save": "Opslaan",
+    "delete": "Verwijderen",
+    "saved": "VPN opgeslagen.",
+    "deleted": "VPN verwijderd.",
+    "deleteConfirm": "Je VPN-configuratie en de daarin bewaarde privésleutel verwijderen?",
+    "visibilityNote": "Let op: iedereen die in een via deze VPN gestart app kan exec'en, kan je sleutel lezen."
   },
   "password": {
     "title": "Wachtwoord wijzigen",

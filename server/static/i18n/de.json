@@ -92,7 +92,8 @@
     "backup": "Sicherung",
     "sessions": "Sitzungen",
     "certificates": "Zertifikate",
-    "signOut": "Abmelden"
+    "signOut": "Abmelden",
+    "vpn": "VPN"
   },
   "launch": {
     "homeDirectory": "Home-Verzeichnis",
@@ -129,7 +130,33 @@
     "sessionStarting": "Session wird gestartet — sie öffnet sich, sobald sie bereit ist.",
     "sessionReady": "Session ist bereit.",
     "sessionReadyOpenFromList": "Session ist bereit — öffne sie in der Sitzungsliste.",
-    "popupBlocked": "Sitzung gestartet — der Browser hat den neuen Tab blockiert. Öffne sie über die hervorgehobene Zeile in der Sitzungsliste."
+    "popupBlocked": "Sitzung gestartet — der Browser hat den neuen Tab blockiert. Öffne sie über die hervorgehobene Zeile in der Sitzungsliste.",
+    "useMyVpn": "Mein VPN verwenden",
+    "vpnNotConfigured": "Es ist noch kein VPN konfiguriert. Füge eines hinzu, um über deine eigene WireGuard-Tunnel zu starten.",
+    "addVpn": "VPN hinzufügen"
+  },
+  "vpn": {
+    "title": "VPN",
+    "subtitle": "Bringe deine eigene WireGuard-Tunnel mit. Füge eine .conf ein oder fülle die Felder aus. Dein Private Key wird nur auf dem Server gespeichert und in deine Sitzungen eingebunden — er erscheint nie in der Oberfläche oder in der Sitzungsliste.",
+    "configuredAs": "Konfiguriert: {label}",
+    "keyStored": "Ein Private Key ist gespeichert.",
+    "noKey": "Noch kein Private Key gespeichert.",
+    "label": "Bezeichnung (optional)",
+    "orPasteConf": "Oder eine WireGuard .conf einfügen",
+    "confHint": "Wenn du eine .conf einfügst, wird sie unverändert verwendet und die Felder unten werden ignoriert.",
+    "endpoint": "Endpunkt",
+    "peerKey": "Öffentlicher Schlüssel des Peers",
+    "allowedIps": "Erlaubte IPs",
+    "address": "Schnittstellenadresse (optional)",
+    "privateKey": "Private Key (nur bei Erstzugabe oder Rotation)",
+    "privateKeyHint": "Leer lassen, um den aktuell gespeicherten Schlüssel zu behalten.",
+    "keyRequired": "Ein Private Key ist erforderlich — füge eine .conf ein, die ihn enthält, oder gib ihn unten ein.",
+    "save": "Speichern",
+    "delete": "Löschen",
+    "saved": "VPN gespeichert.",
+    "deleted": "VPN entfernt.",
+    "deleteConfirm": "Deine VPN-Konfiguration und ihren gespeicherten Private Key entfernen?",
+    "visibilityNote": "Hinweis: Jeder, der in eine über diese VPN gestartete App hineinexecen kann, kann deinen Schlüssel lesen."
   },
   "password": {
     "title": "Passwort ändern",

@@ -14,6 +14,7 @@ import { renderSessions, loadSessions, refreshShareBadges } from "./app/sessions
 import { populateLanguageDropdown, populateGpuDropdown, handleAppSelection, launchModalApp, syncLaunchFileFields, handleLaunchConfirm, pickFileForStorageUpload } from "./app/launch.js";
 import { populateHomeSelect, openHomeDirsModal } from "./app/homedirs.js";
 import { loadPinned, applyPreset, openSavePresetModal, pinnedBehaviors } from "./app/pinned.js";
+import { openVpnModal, checkVpnConfigured, initVpnModal } from "./app/vpn.js";
 
 // ---------------------------------------------------------------------------
 // Shared app state. Each variable is owned by the module that reassigns it
@@ -47,6 +48,23 @@ function showError(el, message) {
 function clearError(el) {
   el.textContent = "";
   el.hidden = true;
+}
+
+// The launch modal's "Use my VPN" hint: shown only while the toggle is on but
+// no tunnel (profile + stored key) is set, pointing the user at the VPN panel.
+async function updateVpnLaunchHint() {
+  const hint = $("vpn-not-configured");
+  if (!$("opt-vpn").checked) {
+    hint.hidden = true;
+    return;
+  }
+  let configured = false;
+  try {
+    configured = await checkVpnConfigured();
+  } catch (_) {
+    configured = false;
+  }
+  hint.hidden = configured;
 }
 
 // ---------------------------------------------------------------------------
@@ -445,6 +463,15 @@ async function init() {
     e.preventDefault();
     if (launchModalApp) await handleLaunchConfirm(launchModalApp);
   });
+  // "Use my VPN" toggle (BYOVPN — ANT-850): surface the "no tunnel yet" hint
+  // only while it's on and unconfigured; a fresh tunnel (saved or deleted)
+  // re-evaluates it via the vreckan:vpn-changed event dispatched by vpn.js.
+  $("opt-vpn").addEventListener("change", updateVpnLaunchHint);
+  window.addEventListener("vreckan:vpn-changed", updateVpnLaunchHint);
+
+  // VPN settings panel (BYOVPN — ANT-850).
+  $("btn-vpn").addEventListener("click", () => openVpnModal());
+  initVpnModal();
 
   // Pinned launch options (Feat 7)
   $("btn-save-preset").addEventListener("click", () => openSavePresetModal());

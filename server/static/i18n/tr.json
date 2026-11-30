@@ -92,7 +92,8 @@
     "backup": "Yedek",
     "sessions": "Oturumlar",
     "certificates": "Sertifikalar",
-    "signOut": "Çıkış yap"
+    "signOut": "Çıkış yap",
+    "vpn": "VPN"
   },
   "launch": {
     "homeDirectory": "Ev dizini",
@@ -129,7 +130,33 @@
     "sessionStarting": "Oturum başlıyor — hazır olunca açılacak.",
     "sessionReady": "Oturum hazır.",
     "sessionReadyOpenFromList": "Oturum hazır — oturum listesinden açın.",
-    "popupBlocked": "Oturum başlatıldı — tarayıcı yeni sekmenin açılmasını engelledi. Oturum listesinde vurgulanan satırdan açın."
+    "popupBlocked": "Oturum başlatıldı — tarayıcı yeni sekmenin açılmasını engelledi. Oturum listesinde vurgulanan satırdan açın.",
+    "useMyVpn": "VPN'imi kullan",
+    "vpnNotConfigured": "Henüz yapılandırılmış bir VPN yok. Kendi WireGuard tüneliniz üzerinden başlatmak için bir tane ekleyin.",
+    "addVpn": "VPN ekle"
+  },
+  "vpn": {
+    "title": "VPN",
+    "subtitle": "Kendi WireGuard tünelinizi kullanın. Bir .conf yapıştırın veya alanları doldurun. Gizli anahtarınız yalnızca sunucuda saklanır ve oturumlarınıza monte edilir — asla arayüzde veya oturum listesinde görünmez.",
+    "configuredAs": "Yapılandırıldı: {label}",
+    "keyStored": "Bir gizli anahtar saklandı.",
+    "noKey": "Henüz saklanmış gizli anahtar yok.",
+    "label": "Etiket (isteğe bağlı)",
+    "orPasteConf": "Veya bir WireGuard .conf yapıştırın",
+    "confHint": "Bir .conf yapıştırırsanız olduğu gibi kullanılır ve aşağıdaki alanlar yok sayılır.",
+    "endpoint": "Uç nokta",
+    "peerKey": "Eşin genel anahtarı",
+    "allowedIps": "İzin verilen IP'ler",
+    "address": "Arayüz adresi (isteğe bağlı)",
+    "privateKey": "Gizli anahtar (yalnızca ilk ekleme veya yenileme)",
+    "privateKeyHint": "Mevcut anahtarı korumak için boş bırakın.",
+    "keyRequired": "Bir gizli anahtar gerekli — onu içeren bir .conf yapıştırın veya aşağıya girin.",
+    "save": "Kaydet",
+    "delete": "Sil",
+    "saved": "VPN kaydedildi.",
+    "deleted": "VPN kaldırıldı.",
+    "deleteConfirm": "VPN yapılandırmanız ve saklanan gizli anahtarı kaldırısın mı?",
+    "visibilityNote": "Not: Bu VPN üzerinden başlatılan bir uygulamada exec yapabilecek herkes gizli anahtarınızı okuyabilir."
   },
   "password": {
     "title": "Parolayı değiştir",

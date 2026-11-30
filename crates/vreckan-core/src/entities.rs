@@ -277,6 +277,43 @@ pub mod app_setting {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
+/// BYOVPN profile (ANT-850): the non-secret half of a user's WireGuard
+/// tunnel, keyed by username. The private key is deliberately *not* a column
+/// here — it lives in the owner-only on-disk secret store (see
+/// `Settings::byovpn_secrets_dir`) so it is never persisted to the database or
+/// surfaced by the API.
+pub mod vpn_config {
+    use sea_orm::entity::prelude::*;
+
+    #[sea_orm::model]
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+    #[sea_orm(table_name = "vpn_configs")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub username: String,
+        /// Human-friendly label shown in the UI (e.g. "Work tunnel"). Not a secret.
+        #[sea_orm(default_value = "")]
+        pub label: String,
+        /// Remote endpoint `host:port` (non-secret).
+        pub endpoint: String,
+        /// The peer's public key (non-secret).
+        pub peer_public_key: String,
+        /// AllowedIPs, comma-joined (non-secret).
+        pub allowed_ips: String,
+        /// The WireGuard interface address (non-secret).
+        pub address: String,
+        /// Unix epoch seconds the profile was created.
+        #[sea_orm(default_value = 0)]
+        pub created_at: i64,
+        /// Unix epoch seconds the profile was last saved.
+        #[sea_orm(default_value = 0)]
+        pub updated_at: i64,
+    }
+
+    #[async_trait::async_trait]
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
 
 pub mod session_share {
     use sea_orm::entity::prelude::*;

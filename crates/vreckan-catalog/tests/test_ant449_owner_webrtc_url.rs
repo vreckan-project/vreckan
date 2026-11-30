@@ -90,6 +90,7 @@ async fn test_launch_owner_url_carries_webrtc_token() {
         true,
         None,
         true,
+        false,
     )
     .await
     .expect("launch_common failed");

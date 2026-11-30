@@ -34,7 +34,7 @@ use crate::entities;
 /// Tables in a sensible restore order. No foreign-key constraints are declared
 /// (cross-references are handled in application code), so the order is only for
 /// readability of the logical backup.
-pub const TABLE_ORDER: [&str; 14] = [
+pub const TABLE_ORDER: [&str; 15] = [
     "users",
     "groups",
     "roles",
@@ -45,6 +45,7 @@ pub const TABLE_ORDER: [&str; 14] = [
     "template_schema_settings",
     "pinned_behaviors",
     "app_settings",
+    "vpn_configs",
     "public_shares",
     "session_shares",
     "sessions",
@@ -221,6 +222,7 @@ impl Db {
             .register(entities::template_schema_setting::Entity)
             .register(entities::pinned_behavior::Entity)
             .register(entities::app_setting::Entity)
+            .register(entities::vpn_config::Entity)
             .sync(&self.conn)
             .await?;
         info!("Configuration database schema synced");
@@ -554,6 +556,18 @@ fn known_columns(table: &str) -> Vec<&'static str> {
         ],
         "pinned_behaviors" => vec!["id", "username", "created_at", "data"],
         "app_settings" => vec!["key", "value"],
+        // The BYOVPN private key is not a column (it lives in the owner-only
+        // on-disk secret store), so a backup carries only the non-secret fields.
+        "vpn_configs" => vec![
+            "username",
+            "label",
+            "endpoint",
+            "peer_public_key",
+            "allowed_ips",
+            "address",
+            "created_at",
+            "updated_at",
+        ],
         _ => vec![],
     }
 }

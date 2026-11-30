@@ -67,6 +67,7 @@
       <div class="sidebar-footer">
         <span id="user-label" class="muted"></span>
         <div class="sidebar-footer-actions">
+          <button id="btn-vpn" class="btn btn-ghost btn-sm" data-i18n="nav.vpn">VPN</button>
           <button id="btn-change-password" class="btn btn-ghost btn-sm" data-i18n="common.password">Password</button>
           <button id="btn-logout" class="btn btn-ghost btn-sm" data-i18n="nav.signOut">Sign out</button>
         </div>
@@ -417,11 +418,71 @@
           <span data-i18n="launch.wayland">Wayland</span>
         </label>
       </div>
+      <div class="field field-row">
+        <label class="check">
+          <input type="checkbox" id="opt-vpn">
+          <span data-i18n="launch.useMyVpn">Use my VPN</span>
+        </label>
+      </div>
+      <p id="vpn-not-configured" class="muted" hidden>
+        <span data-i18n="launch.vpnNotConfigured">No VPN is configured yet. Add one to launch through your own WireGuard tunnel.</span>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-open-vpn-from-launch" data-i18n="launch.addVpn">Add a VPN</button>
+      </p>
       <p id="launch-error" class="error" role="alert" hidden></p>
       <div class="modal-actions">
         <button type="button" class="btn btn-ghost btn-sm btn-save-preset" id="btn-save-preset" data-i18n="launch.savePreset">Save as preset</button>
         <button type="button" class="btn btn-ghost" id="launch-cancel" data-i18n="common.cancel">Cancel</button>
         <button type="submit" class="btn btn-primary" id="launch-submit" data-i18n="launch.launch">Launch</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ===== VPN settings modal (BYOVPN — ANT-850) ===== -->
+<div id="modal-vpn" class="modal-backdrop" hidden>
+  <div class="modal card" role="dialog" aria-modal="true" aria-labelledby="vpn-title">
+    <h3 id="vpn-title" data-i18n="vpn.title">VPN</h3>
+    <p class="muted" data-i18n="vpn.subtitle">Bring your own WireGuard tunnel. Paste a .conf or fill in the fields. Your private key is stored only on the server and mounted into your sessions — it never appears in the UI or the session list.</p>
+    <div id="vpn-status" class="vpn-status muted"></div>
+    <form id="vpn-form">
+      <div class="field">
+        <label for="vpn-label" data-i18n="vpn.label">Label (optional)</label>
+        <input type="text" id="vpn-label" placeholder="My WireGuard">
+      </div>
+      <div class="modal-section" data-i18n="vpn.orPasteConf">Or paste a WireGuard .conf</div>
+      <div class="field">
+        <textarea id="vpn-conf" rows="6" class="vpn-conf" placeholder="[Interface]&#10;Address = 10.66.66.2/32&#10;PrivateKey = &lt;base64&gt;&#10;&#10;[Peer]&#10;PublicKey = &lt;base64&gt;&#10;Endpoint = vpn.example.com:51820&#10;AllowedIPs = 0.0.0.0/0"></textarea>
+        <p class="muted" id="vpn-conf-hint" data-i18n="vpn.confHint">If you paste a .conf it is used as-is and the fields below are ignored.</p>
+      </div>
+      <hr>
+      <div class="field">
+        <label for="vpn-endpoint" data-i18n="vpn.endpoint">Endpoint</label>
+        <input type="text" id="vpn-endpoint" placeholder="vpn.example.com:51820" spellcheck="false">
+      </div>
+      <div class="field">
+        <label for="vpn-peer" data-i18n="vpn.peerKey">Peer public key</label>
+        <input type="text" id="vpn-peer" placeholder="Base64 peer public key" autocomplete="off" spellcheck="false">
+      </div>
+      <div class="field">
+        <label for="vpn-allowed" data-i18n="vpn.allowedIps">Allowed IPs</label>
+        <input type="text" id="vpn-allowed" placeholder="0.0.0.0/0" spellcheck="false">
+      </div>
+      <div class="field">
+        <label for="vpn-address" data-i18n="vpn.address">Interface address (optional)</label>
+        <input type="text" id="vpn-address" placeholder="10.66.66.2/32" spellcheck="false">
+      </div>
+      <div class="field" id="vpn-key-field">
+        <label for="vpn-key" data-i18n="vpn.privateKey">Private key (first add or rotation only)</label>
+        <input type="password" id="vpn-key" placeholder="Base64 private key" autocomplete="new-password" spellcheck="false">
+        <p class="muted" id="vpn-key-hint" data-i18n="vpn.privateKeyHint">Leave blank to keep the currently stored key.</p>
+        <p class="muted" data-i18n="vpn.visibilityNote">Note: anyone who can exec into an app launched through this VPN can read your key.</p>
+      </div>
+      <p id="vpn-key-required" class="muted" hidden data-i18n="vpn.keyRequired">A private key is required — paste a .conf that includes it, or enter it below.</p>
+      <p id="vpn-error" class="error" role="alert" hidden></p>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost btn-danger" id="vpn-delete" data-i18n="vpn.delete">Delete</button>
+        <button type="button" class="btn btn-ghost" id="vpn-cancel" data-i18n="common.cancel">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="vpn-save" data-i18n="vpn.save">Save</button>
       </div>
     </form>
   </div>

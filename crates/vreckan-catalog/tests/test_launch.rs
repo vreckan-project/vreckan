@@ -120,6 +120,7 @@ async fn run_launch(sc: &mut SecureClient, args: LaunchArgs) -> (catalog::Launch
         args.wayland_mode,
         args.session_name,
         args.check_access,
+        false,
     )
     .await;
     let result = result.expect("launch_common failed");
@@ -366,6 +367,7 @@ async fn test_launch_unknown_gpu_rejected() {
         true,
         None,
         true,
+        false,
     )
     .await;
     let (status, _) = result.unwrap_err();
@@ -404,6 +406,7 @@ async fn test_launch_nvidia_gpu_rejected_when_unsupported() {
         true,
         None,
         true,
+        false,
     )
     .await;
     let (status, _) = result.unwrap_err();
@@ -461,6 +464,7 @@ async fn test_launch_denied_without_access() {
         true,
         None,
         true,
+        false,
     )
     .await;
     let (status, _) = result.unwrap_err();
@@ -490,6 +494,7 @@ async fn test_launch_missing_app_404() {
         true,
         None,
         true,
+        false,
     )
     .await;
     let (status, _) = result.unwrap_err();
@@ -804,6 +809,7 @@ async fn test_launch_url_env_var_mapping() {
         true,
         None,
         true,
+        false,
     )
     .await
     .unwrap();

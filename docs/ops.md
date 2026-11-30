@@ -768,6 +768,8 @@ pre-creates and owns the directory, so no other change is needed.
 │   └── vreckan_public/        publicly shared files
 ├── ssl/                       TLS certs: self-signed (vreckan_dev.*); also the E2EE server key (server_key.pem, 0600)
 ├── acme/                      ACME cert mirror (best-effort; the config DB is the source of truth)
+├── secrets/
+│   └── byovpn/                BYOVPN (ANT-850): per-user WireGuard private keys (0600) + staged per-session wg0.conf (0400); dir 0700
 ├── autostart_cache/           cached autostart scripts
 ├── app_stores_cache/          cached app-store YAML files
 └── backups/                   backup archives (0600)
@@ -782,3 +784,43 @@ pre-creates and owns the directory, so no other change is needed.
   query logging is available via the SeaORM `sqlx_logging_level` hook.
 - First-run credentials, cert selection, and startup loads are all logged —
   `docker compose logs -f vreckan-http` is the primary diagnostic surface.
+
+## 9. BYOVPN — bring-your-own VPN (ANT-850)
+
+Users can supply their own WireGuard tunnel ("VPN" panel in the web client):
+they paste or upload a WireGuard `.conf` (or fill the fields in), and each
+session they launch can opt in via the "Use my VPN" toggle in the launch
+modal. The vreckan server owns the key handling; the **app image owns the
+tunnel client** (it must ship `wireguard-tools` and a boot mod that runs
+`wg-quick up wg0` from the mounted config).
+
+**Where the secrets live.** The non-secret half of the profile (label,
+endpoint, peer public key, allowed IPs, interface address) is a `vpn_configs`
+DB row — it survives DB backup/restore. The **private key is never in the DB
+or the API**: it is an owner-only `0600` file under
+`VRECKAN_BYOVPN_SECRETS_DIR` (default `/data/secrets/byovpn`, created `0700`),
+named after the sanitized username — the same on-disk secret-store mechanism
+the E2EE server key uses. Because the default directory is inside the data
+root, the usual `/data` backup covers it; if you override the setting to a
+path outside the data root, back up that path as well (the key is *not* in
+the DB dump).
+
+**Delivery at launch.** For an opted-in session the server renders the
+`wg0.conf` (profile + key), stages a per-session copy **`0400`** in the
+secrets directory, bind-mounts it **read-only** at
+`/etc/wireguard/wg0.conf`, and sets `VRECKAN_VPN=1` in the container
+environment. The key is never passed via environment variable. The staged
+per-session file is removed on session stop (best effort).
+
+**Failure mode: fail-closed with a loud message.** If the user opts in
+without a stored profile the launch fails with 400 "No VPN is configured.
+Add one in the VPN panel first."; if the key file is missing, 400 "VPN key
+not found on the server." — the app does not silently fall back to direct
+egress.
+
+**Rotation & revocation.** Re-saving a key from the VPN panel overwrites the
+stored key file; sessions already running keep the config staged at their
+launch and pick up the new key on their next launch/reconnect. Deleting the
+VPN from the panel removes both the profile row and the key file. The panel
+surfaces the visibility contract: anyone who can `exec` into an app launched
+through the VPN can read the key.

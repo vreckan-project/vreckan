@@ -92,7 +92,8 @@
     "backup": "Backup",
     "sessions": "Sessions",
     "certificates": "Certificates",
-    "signOut": "Sign out"
+    "signOut": "Sign out",
+    "vpn": "VPN"
   },
   "launch": {
     "homeDirectory": "Home directory",
@@ -129,7 +130,33 @@
     "sessionStarting": "Session is starting — it will open as soon as it’s ready.",
     "sessionReady": "Session is ready.",
     "sessionReadyOpenFromList": "Session is ready — open it from the session list.",
-    "popupBlocked": "Session started — the browser blocked the new tab. Open it from the highlighted row in the session list."
+    "popupBlocked": "Session started — the browser blocked the new tab. Open it from the highlighted row in the session list.",
+    "useMyVpn": "Use my VPN",
+    "vpnNotConfigured": "No VPN is configured yet. Add one to launch through your own WireGuard tunnel.",
+    "addVpn": "Add a VPN"
+  },
+  "vpn": {
+    "title": "VPN",
+    "subtitle": "Bring your own WireGuard tunnel. Paste a .conf or fill in the fields. Your private key is stored only on the server and mounted into your sessions — it never appears in the UI or the session list.",
+    "configuredAs": "Configured: {label}",
+    "keyStored": "A private key is stored.",
+    "noKey": "No private key stored yet.",
+    "label": "Label (optional)",
+    "orPasteConf": "Or paste a WireGuard .conf",
+    "confHint": "If you paste a .conf it is used as-is and the fields below are ignored.",
+    "endpoint": "Endpoint",
+    "peerKey": "Peer public key",
+    "allowedIps": "Allowed IPs",
+    "address": "Interface address (optional)",
+    "privateKey": "Private key (first add or rotation only)",
+    "privateKeyHint": "Leave blank to keep the currently stored key.",
+    "keyRequired": "A private key is required — paste a .conf that includes it, or enter it below.",
+    "save": "Save",
+    "delete": "Delete",
+    "saved": "VPN saved.",
+    "deleted": "VPN removed.",
+    "deleteConfirm": "Remove your VPN configuration and its stored private key?",
+    "visibilityNote": "Note: anyone who can exec into an app launched through this VPN can read your key."
   },
   "password": {
     "title": "Change password",
