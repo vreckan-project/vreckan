@@ -92,7 +92,8 @@
     "backup": "备份",
     "sessions": "会话",
     "certificates": "证书",
-    "signOut": "退出"
+    "signOut": "退出",
+    "vpn": "VPN"
   },
   "launch": {
     "homeDirectory": "主目录",
@@ -129,7 +130,33 @@
     "sessionStarting": "会话正在启动 — 就绪后会自动打开。",
     "sessionReady": "会话已就绪。",
     "sessionReadyOpenFromList": "会话已就绪 — 请从会话列表打开。",
-    "popupBlocked": "会话已启动 — 浏览器拦截了新标签页。请从会话列表中高亮的行打开。"
+    "popupBlocked": "会话已启动 — 浏览器拦截了新标签页。请从会话列表中高亮的行打开。",
+    "useMyVpn": "使用我的 VPN",
+    "vpnNotConfigured": "尚未配置 VPN。添加一个以通过你自己的 WireGuard 隧道启动。",
+    "addVpn": "添加 VPN"
+  },
+  "vpn": {
+    "title": "VPN",
+    "subtitle": "使用你自己的 WireGuard 隧道。粘贴一个 .conf 或填写各字段。你的私钥仅保存在服务器上并挂载到你的会话中 —— 它绝不会出现在界面或会话列表中。",
+    "configuredAs": "已配置：{label}",
+    "keyStored": "已保存私钥。",
+    "noKey": "尚未保存私钥。",
+    "label": "标签（可选）",
+    "orPasteConf": "或粘贴一个 WireGuard .conf",
+    "confHint": "如果你粘贴了 .conf，它将按原样使用，下方的字段会被忽略。",
+    "endpoint": "端点",
+    "peerKey": "对端公钥",
+    "allowedIps": "允许的 IP",
+    "address": "接口地址（可选）",
+    "privateKey": "私钥（仅首次添加或轮换时）",
+    "privateKeyHint": "留空以保留当前已保存的密钥。",
+    "keyRequired": "需要私钥 —— 粘贴包含它的 .conf，或在下方输入。",
+    "save": "保存",
+    "delete": "删除",
+    "saved": "VPN 已保存。",
+    "deleted": "VPN 已移除。",
+    "deleteConfirm": "移除你的 VPN 配置及其已保存的私钥？",
+    "visibilityNote": "注意:任何能够对你通过此 VPN 启动的应用执行 exec 的人都可以读取你的私钥。"
   },
   "password": {
     "title": "更改密码",

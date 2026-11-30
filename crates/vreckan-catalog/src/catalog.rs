@@ -1008,6 +1008,10 @@ pub struct LaunchRequestSimple {
     pub wayland_mode: bool,
     #[serde(default)]
     pub session_name: Option<String>,
+    /// "Use my VPN" toggle (default off): when set, the caller's BYOVPN
+    /// WireGuard tunnel is staged and mounted read-only into the container.
+    #[serde(default)]
+    pub use_vpn: bool,
 }
 
 /// Body for `POST /api/launch/url`. Mirrors `models.LaunchRequestURL`.
@@ -1027,6 +1031,9 @@ pub struct LaunchRequestURL {
     pub wayland_mode: bool,
     #[serde(default)]
     pub session_name: Option<String>,
+    /// "Use my VPN" toggle (default off).
+    #[serde(default)]
+    pub use_vpn: bool,
 }
 
 /// Body for `POST /api/launch/file`. Mirrors `models.LaunchRequestFile`.
@@ -1050,6 +1057,9 @@ pub struct LaunchRequestFile {
     pub wayland_mode: bool,
     #[serde(default)]
     pub session_name: Option<String>,
+    /// "Use my VPN" toggle (default off).
+    #[serde(default)]
+    pub use_vpn: bool,
 }
 
 /// Body for `POST /api/launch/file_path`. Mirrors `models.LaunchRequestFilePath`.
@@ -1069,6 +1079,9 @@ pub struct LaunchRequestFilePath {
     pub wayland_mode: bool,
     #[serde(default)]
     pub session_name: Option<String>,
+    /// "Use my VPN" toggle (default off).
+    #[serde(default)]
+    pub use_vpn: bool,
 }
 
 /// Body for `POST /api/sessions/{id}/send_file`. Mirrors
@@ -2067,6 +2080,7 @@ pub async fn launch_common(
     wayland_mode: bool,
     session_name: Option<&str>,
     check_access: bool,
+    use_vpn: bool,
 ) -> Result<LaunchResponse, (StatusCode, String)> {
     let settings = &state.settings;
 
@@ -2476,6 +2490,68 @@ pub async fn launch_common(
     }
     apply_external_mounts(&mut volumes, username, host_mount_path.as_deref());
 
+    // --- BYOVPN (ANT-850): stage the per-session wg0.conf + read-only mount --
+    // When the caller opted in ("Use my VPN"), read the user's stored profile
+    // plus the on-disk private key, stage a per-session `0400` wg0.conf in the
+    // secret store, and bind-mount it read-only at /etc/wireguard/wg0.conf. The
+    // image-side boot mod runs `wg-quick up wg0` from that file. The staged file
+    // holds the private key, so the key never appears in the launch form, the
+    // DB, or the API (security sign-off, ANT-850).
+    if use_vpn {
+        let profile = match crate::vpn::load_profile(state, username).await {
+            Some(p) => p,
+            None => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "No VPN is configured. Add one in the VPN panel first.".to_string(),
+                ))
+            }
+        };
+        let key = crate::vpn::read_key(settings, username).ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "VPN key not found on the server.".to_string(),
+            )
+        })?;
+        let conf = crate::vpn::render_conf(&profile, &key);
+        // File I/O off the reactor. `stage_session_conf` only needs the secrets
+        // dir, so an owned `Settings` clone is moved into the 'static closure —
+        // the outer `&Settings` borrow (tied to `state`) is not 'static enough
+        // for `spawn_blocking`.
+        let settings_owned = settings.clone();
+        let sid = session_id.clone();
+        let host_conf = tokio::task::spawn_blocking(move || {
+            crate::vpn::stage_session_conf(&settings_owned, &sid, &conf)
+        })
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("VPN staging task failed: {e}"),
+            )
+        })?
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to stage the VPN configuration: {e}"),
+            )
+        })?;
+        let host_conf_path = host_conf.to_string_lossy().to_string();
+        let translated = abspath(&translate_path_to_host(&prefix_map, &host_conf_path));
+        volumes.insert(
+            translated,
+            VolumeSpec {
+                bind: "/etc/wireguard/wg0.conf".into(),
+                mode: "ro".into(),
+            },
+        );
+        final_env.insert("VRECKAN_VPN".into(), "1".into());
+        info!(
+            "[{session_id}] BYOVPN enabled for {username} (endpoint {}): staged wg0.conf, mounted ro at /etc/wireguard/wg0.conf",
+            profile.endpoint
+        );
+    }
+
     // --- Launch the container ----------------------------------------------
     let network = state.discovered_network.read().await.clone();
 
@@ -2622,6 +2698,7 @@ pub async fn launch_common(
         "password": password.clone(),
         "gpu_config": gpu_config.clone(),
         "wayland_mode": wayland_mode,
+        "use_vpn": use_vpn,
         "ephemeral": is_ephemeral_launch,
         "launch_image_digest": launch_digest,
         "container_registry": {
@@ -3204,6 +3281,7 @@ async fn launch_simple(
         req.wayland_mode,
         req.session_name.as_deref(),
         true,
+        req.use_vpn,
     )
     .await
     {
@@ -3270,6 +3348,7 @@ async fn launch_url(
         req.wayland_mode,
         req.session_name.as_deref(),
         true,
+        req.use_vpn,
     )
     .await
     {
@@ -3346,6 +3425,7 @@ async fn launch_file(
         req.wayland_mode,
         req.session_name.as_deref(),
         true,
+        req.use_vpn,
     )
     .await;
     let _ = std::fs::remove_file(&temp_path);
@@ -3456,6 +3536,7 @@ async fn launch_file_path(
         req.wayland_mode,
         req.session_name.as_deref(),
         true,
+        req.use_vpn,
     )
     .await
     {
@@ -3668,6 +3749,12 @@ pub async fn stop_session(state: &AppState, session_id: &str) -> Result<(), sea_
     // UI shows "session ended" instead of a dead iframe. A no-op for
     // non-collaboration sessions (they have no room connections).
     vreckan_collab::collaboration::notify_session_ended(state, session_id).await;
+    // Remove the staged BYOVPN wg0.conf for this session (ANT-850). Best effort
+    // and a no-op when the session never opted into a VPN (no staged file), so
+    // the owner-only secret-store file does not outlive the session.
+    if session_data.get("use_vpn").and_then(|v| v.as_bool()).unwrap_or(false) {
+        crate::vpn::cleanup_session_conf(&state.settings, session_id);
+    }
     save_sessions(state).await?;
     info!(
         "[{session_id}] Session stopped; containers are torn down in the background."
@@ -4837,7 +4924,11 @@ pub fn catalog_router() -> Router<AppState> {
         .route("/sessions/{session_id}/recreate", post(recreate_my_session))
         .route("/sessions/{session_id}/join", post(join_my_session))
         .route("/sessions/{session_id}/send_file", post(send_file_to_session))
-}
+        // BYOVPN (ANT-850): the caller's own WireGuard tunnel config. Merged here
+        // so every mount point of `catalog_router` (the admin app + the test
+        // harnesses) exposes `/api/vpn` with no extra wiring.
+        .merge(crate::vpn::vpn_router())
+    }
 
 #[cfg(test)]
 mod tests {

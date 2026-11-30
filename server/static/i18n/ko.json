@@ -92,7 +92,8 @@
     "backup": "백업",
     "sessions": "세션",
     "certificates": "인증서",
-    "signOut": "로그아웃"
+    "signOut": "로그아웃",
+    "vpn": "VPN"
   },
   "launch": {
     "homeDirectory": "홈 디렉터리",
@@ -129,7 +130,33 @@
     "sessionStarting": "세션을 시작하는 중입니다 — 준비가 되면 열립니다.",
     "sessionReady": "세션 준비가 완료되었습니다.",
     "sessionReadyOpenFromList": "세션 준비가 완료되었습니다 — 세션 목록에서 여세요.",
-    "popupBlocked": "세션이 시작되었습니다 — 브라우저가 새 탭을 차단했습니다. 세션 목록의 강조된 행에서 여세요."
+    "popupBlocked": "세션이 시작되었습니다 — 브라우저가 새 탭을 차단했습니다. 세션 목록의 강조된 행에서 여세요.",
+    "useMyVpn": "내 VPN 사용",
+    "vpnNotConfigured": "아직 설정된 VPN이 없습니다. 자신의 WireGuard 터널을 통해 시작하려면 VPN을 추가하세요.",
+    "addVpn": "VPN 추가"
+  },
+  "vpn": {
+    "title": "VPN",
+    "subtitle": "나만의 WireGuard 터널을 사용하세요. .conf를 붙여넣거나 필드를 채우세요. 개인 키는 서버에만 저장되며 세션에 마운트됩니다 — UI나 세션 목록에 표시되지 않습니다.",
+    "configuredAs": "설정됨: {label}",
+    "keyStored": "개인 키가 저장되어 있습니다.",
+    "noKey": "아직 저장된 개인 키가 없습니다.",
+    "label": "레이블(선택)",
+    "orPasteConf": "또는 WireGuard .conf 붙여넣기",
+    "confHint": ".conf를 붙여넣으면 그대로 사용되고 아래 필드는 무시됩니다.",
+    "endpoint": "엔드포인트",
+    "peerKey": "피어 공개 키",
+    "allowedIps": "허용된 IP",
+    "address": "인터페이스 주소(선택)",
+    "privateKey": "개인 키(처음 추가 또는 로테이션 시에만)",
+    "privateKeyHint": "현재 저장된 키를 유지하려면 비워 두세요.",
+    "keyRequired": "개인 키가 필요합니다 — 그것이 포함된 .conf를 붙여넣거나 아래에 입력하세요.",
+    "save": "저장",
+    "delete": "삭제",
+    "saved": "VPN이 저장되었습니다.",
+    "deleted": "VPN이 제거되었습니다.",
+    "deleteConfirm": "VPN 구성 및 저장된 개인 키를 제거할까요?",
+    "visibilityNote": "참고: 이 VPN을 통해 시작된 앱에서 exec를 실행할 수 있는 사람은 누구든 당신의 개인 키를 읽을 수 있습니다."
   },
   "password": {
     "title": "비밀번호 변경",

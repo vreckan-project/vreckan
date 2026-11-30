@@ -1275,6 +1275,7 @@ async fn test_launch_caches_image_metadata() {
         false,
         None,
         false,
+        false,
     )
     .await
     .expect("launch_common failed");

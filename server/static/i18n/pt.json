@@ -92,7 +92,8 @@
     "backup": "Backup",
     "sessions": "Sessões",
     "certificates": "Certificados",
-    "signOut": "Sair"
+    "signOut": "Sair",
+    "vpn": "VPN"
   },
   "launch": {
     "homeDirectory": "Diretório pessoal",
@@ -129,7 +130,33 @@
     "sessionStarting": "A sessão está a iniciar — será aberta assim que estiver pronta.",
     "sessionReady": "A sessão está pronta.",
     "sessionReadyOpenFromList": "A sessão está pronta — abra-a a partir da lista de sessões.",
-    "popupBlocked": "Sessão iniciada — o navegador bloqueou a nova aba. Abra-a a partir da linha destacada na lista de sessões."
+    "popupBlocked": "Sessão iniciada — o navegador bloqueou a nova aba. Abra-a a partir da linha destacada na lista de sessões.",
+    "useMyVpn": "Usar meu VPN",
+    "vpnNotConfigured": "Nenhum VPN foi configurado ainda. Adicione um para iniciar pelo seu próprio túnel WireGuard.",
+    "addVpn": "Adicionar um VPN"
+  },
+  "vpn": {
+    "title": "VPN",
+    "subtitle": "Traga o seu próprio túnel WireGuard. Cole um .conf ou preencha os campos. Sua chave privada é armazenada apenas no servidor e montada nas suas sessões — ela nunca aparece na interface nem na lista de sessões.",
+    "configuredAs": "Configurado: {label}",
+    "keyStored": "Uma chave privada está armazenada.",
+    "noKey": "Nenhuma chave privada foi armazenada ainda.",
+    "label": "Rótulo (opcional)",
+    "orPasteConf": "Ou cole um .conf do WireGuard",
+    "confHint": "Se você colar um .conf, ele é usado como está e os campos abaixo são ignorados.",
+    "endpoint": "Ponto final",
+    "peerKey": "Chave pública do par",
+    "allowedIps": "IPs permitidos",
+    "address": "Endereço da interface (opcional)",
+    "privateKey": "Chave privada (apenas na adição ou rotação)",
+    "privateKeyHint": "Deixe em branco para manter a chave atualmente armazenada.",
+    "keyRequired": "Uma chave privada é necessária — cole um .conf que a inclua ou digite-a abaixo.",
+    "save": "Salvar",
+    "delete": "Excluir",
+    "saved": "VPN salvo.",
+    "deleted": "VPN removido.",
+    "deleteConfirm": "Remover sua configuração de VPN e sua chave privada armazenada?",
+    "visibilityNote": "Aviso: qualquer pessoa que possa executar um comando (exec) em um app iniciado por meio desta VPN pode ler sua chave."
   },
   "password": {
     "title": "Alterar senha",

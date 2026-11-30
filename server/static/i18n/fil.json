@@ -92,7 +92,8 @@
     "backup": "Backup",
     "sessions": "Mga Session",
     "certificates": "Mga Certificate",
-    "signOut": "Mag-sign out"
+    "signOut": "Mag-sign out",
+    "vpn": "VPN"
   },
   "launch": {
     "homeDirectory": "Home directory",
@@ -129,7 +130,33 @@
     "sessionStarting": "Sinisimulan ang session — buksan ito kapag handa na.",
     "sessionReady": "Handa na ang session.",
     "sessionReadyOpenFromList": "Handa na ang session — buksan ito sa listahan ng sessions.",
-    "popupBlocked": "Nag-start ang session — binlok ng browser ang bagong tab. Buksan ito mula sa pinapahayag na linya sa listahan ng session."
+    "popupBlocked": "Nag-start ang session — binlok ng browser ang bagong tab. Buksan ito mula sa pinapahayag na linya sa listahan ng session.",
+    "useMyVpn": "Gumamit ng aking VPN",
+    "vpnNotConfigured": "Wala pang na-configure na VPN. Magdagdag ng isa para mag-launch sa pamamagitan ng iyong sariling WireGuard tunnel.",
+    "addVpn": "Magdagdag ng VPN"
+  },
+  "vpn": {
+    "title": "VPN",
+    "subtitle": "Dalhin ang iyong sariling WireGuard tunnel. I-paste ang isang .conf o punan ang mga field. Ipinapanatili ang iyong private key sa server lamang at pinapa-mount sa iyong mga session — hindi ito nagpapakita sa UI o sa listahan ng session.",
+    "configuredAs": "Na-configure: {label}",
+    "keyStored": "May naaayos na private key.",
+    "noKey": "Wala pang naaayos na private key.",
+    "label": "Label (opsyonal)",
+    "orPasteConf": "O i-paste ang isang WireGuard .conf",
+    "confHint": "Kung i-paste mo ang isang .conf, gagamitin ito nang kabilang-isa at iniignore ang mga field sa ibaba.",
+    "endpoint": "Endpoint",
+    "peerKey": "Peer public key",
+    "allowedIps": "Mga allowed na IP",
+    "address": "Interface address (opsyonal)",
+    "privateKey": "Private key (sa unang pagdagdag o pag-rotate lamang)",
+    "privateKeyHint": "Iwan blangkong para manatili ang kasalukuyang naaayos na key.",
+    "keyRequired": "Kailangan ng private key — i-paste ang isang .conf na naglalaman ng isang, o i-enter sa ibaba.",
+    "save": "I-save",
+    "delete": "Burahin",
+    "saved": "Na-save ang VPN.",
+    "deleted": "Kinuratin ang VPN.",
+    "deleteConfirm": "Aalisin ang iyong VPN configuration at ang naaayos na private key nito?",
+    "visibilityNote": "Paalala: ang sinumang makakapag-exec sa isang app na nag-launch sa pamamagitan ng VPN na ito ay maaaring magbasa ng iyong key."
   },
   "password": {
     "title": "Baguhin ang password",

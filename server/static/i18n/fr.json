@@ -92,7 +92,8 @@
     "backup": "Sauvegarde",
     "sessions": "Sessions",
     "certificates": "Certificats",
-    "signOut": "Se déconnecter"
+    "signOut": "Se déconnecter",
+    "vpn": "VPN"
   },
   "launch": {
     "homeDirectory": "Répertoire personnel",
@@ -129,7 +130,33 @@
     "sessionStarting": "La session démarre — elle s'ouvrira dès qu'elle sera prête.",
     "sessionReady": "La session est prête.",
     "sessionReadyOpenFromList": "La session est prête — ouvrez-la depuis la liste des sessions.",
-    "popupBlocked": "Session démarrée — le navigateur a bloqué le nouvel onglet. Ouvrez-la depuis la ligne surlignée de la liste de sessions."
+    "popupBlocked": "Session démarrée — le navigateur a bloqué le nouvel onglet. Ouvrez-la depuis la ligne surlignée de la liste de sessions.",
+    "useMyVpn": "Utiliser mon VPN",
+    "vpnNotConfigured": "Aucun VPN n'est configuré pour l'instant. Ajoutez-en un pour démarrer via votre propre tunnel WireGuard.",
+    "addVpn": "Ajouter un VPN"
+  },
+  "vpn": {
+    "title": "VPN",
+    "subtitle": "Apportez votre propre tunnel WireGuard. Collez un .conf ou remplissez les champs. Votre clé privée est stockée uniquement sur le serveur et montée dans vos sessions — elle n'apparaît jamais dans l'interface ni dans la liste des sessions.",
+    "configuredAs": "Configuré : {label}",
+    "keyStored": "Une clé privée est stockée.",
+    "noKey": "Aucune clé privée n'est stockée pour l'instant.",
+    "label": "Libellé (facultatif)",
+    "orPasteConf": "Ou collez un .conf WireGuard",
+    "confHint": "Si vous collez un .conf, il est utilisé tel quel et les champs ci-dessous sont ignorés.",
+    "endpoint": "Point de terminaison",
+    "peerKey": "Clé publique du pair",
+    "allowedIps": "IP autorisées",
+    "address": "Adresse de l'interface (facultatif)",
+    "privateKey": "Clé privée (ajout initial ou rotation uniquement)",
+    "privateKeyHint": "Laissez vide pour conserver la clé actuellement stockée.",
+    "keyRequired": "Une clé privée est requise — collez un .conf qui l'inclut ou saisissez-la ci-dessous.",
+    "save": "Enregistrer",
+    "delete": "Supprimer",
+    "saved": "VPN enregistré.",
+    "deleted": "VPN supprimé.",
+    "deleteConfirm": "Supprimer votre configuration VPN et sa clé privée stockée ?",
+    "visibilityNote": "Remarque : toute personne pouvant exécuter une commande (exec) dans une app lancée via ce VPN peut lire votre clé."
   },
   "password": {
     "title": "Changer le mot de passe",

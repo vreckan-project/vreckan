@@ -1682,6 +1682,7 @@ async fn launch_meta_for_customization(
         req.wayland_mode,
         None,
         false,
+        false,
     )
     .await
     {

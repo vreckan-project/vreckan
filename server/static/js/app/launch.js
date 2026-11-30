@@ -105,6 +105,7 @@ function currentLaunchPayload(applicationId, extra) {
     selected_gpu: $("field-gpu").hidden ? null : $("opt-gpu").value === "none" ? null : $("opt-gpu").value,
     launch_in_room_mode: $("opt-room-mode").checked,
     wayland_mode: $("opt-wayland").checked,
+    use_vpn: $("opt-vpn").checked,
     ...(extra || {}),
   };
 }
@@ -241,6 +242,10 @@ function openLaunchModal(app) {
   $("launch-server-file").value = "";
   $("launch-open-on-launch").checked = false;
   syncLaunchFileFields();
+  // A fresh launch defaults to no VPN; the "no tunnel yet" hint re-appears only
+  // if the user toggles "Use my VPN" on (see the opt-vpn change handler).
+  $("opt-vpn").checked = false;
+  $("vpn-not-configured").hidden = true;
   $("launch-error").hidden = true;
   $("launch-upload-status").hidden = true;
   $("launch-submit").disabled = false;

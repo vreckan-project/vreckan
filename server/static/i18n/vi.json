@@ -92,7 +92,8 @@
     "backup": "Sao lưu",
     "sessions": "Phiên",
     "certificates": "Chứng chỉ",
-    "signOut": "Đăng xuất"
+    "signOut": "Đăng xuất",
+    "vpn": "VPN"
   },
   "launch": {
     "homeDirectory": "Thư mục chính",
@@ -129,7 +130,33 @@
     "sessionStarting": "Đang khởi động phiên — sẽ mở khi sẵn sàng.",
     "sessionReady": "Phiên đã sẵn sàng.",
     "sessionReadyOpenFromList": "Phiên đã sẵn sàng — mở từ danh sách phiên.",
-    "popupBlocked": "Phiên đã khởi động — trình duyệt đã chặn tab mới. Mở nó từ dòng được đánh dấu trong danh sách phiên."
+    "popupBlocked": "Phiên đã khởi động — trình duyệt đã chặn tab mới. Mở nó từ dòng được đánh dấu trong danh sách phiên.",
+    "useMyVpn": "Dùng VPN của tôi",
+    "vpnNotConfigured": "Chưa có VPN nào được cấu hình. Hãy thêm một cái để khởi động qua đường hầm WireGuard của riêng bạn.",
+    "addVpn": "Thêm một VPN"
+  },
+  "vpn": {
+    "title": "VPN",
+    "subtitle": "Hãy dùng đường hầm WireGuard của riêng bạn. Dán một .conf hoặc điền vào các trường. Khóa riêng của bạn chỉ được lưu trên máy chủ và được gắn (mount) vào các phiên của bạn — nó không bao giờ xuất hiện trong giao diện hay danh sách phiên.",
+    "configuredAs": "Đã cấu hình: {label}",
+    "keyStored": "Một khóa riêng đang được lưu.",
+    "noKey": "Chưa có khóa riêng nào được lưu.",
+    "label": "Nhãn (tùy chọn)",
+    "orPasteConf": "Hoặc dán một .conf WireGuard",
+    "confHint": "Nếu bạn dán một .conf, nó sẽ được dùng y nguyên và các trường bên dưới sẽ bị bỏ qua.",
+    "endpoint": "Điểm cuối",
+    "peerKey": "Khóa công khai của peer",
+    "allowedIps": "IP được phép",
+    "address": "Địa chỉ giao diện (tùy chọn)",
+    "privateKey": "Khóa riêng (chỉ khi thêm lần đầu hoặc xoay vòng)",
+    "privateKeyHint": "Để trống để giữ khóa đang được lưu hiện tại.",
+    "keyRequired": "Cần một khóa riêng — hãy dán một .conf chứa khóa đó hoặc nhập bên dưới.",
+    "save": "Lưu",
+    "delete": "Xóa",
+    "saved": "Đã lưu VPN.",
+    "deleted": "Đã gỡ VPN.",
+    "deleteConfirm": "Gỡ cấu hình VPN và khóa riêng được lưu của nó?",
+    "visibilityNote": "Lưu ý: bất kỳ ai có thể thực hiện lệnh (exec) trong ứng dụng được khởi động qua VPN này đều có thể đọc khóa riêng của bạn."
   },
   "password": {
     "title": "Đổi mật khẩu",

@@ -92,7 +92,8 @@
     "backup": "Backup",
     "sessions": "Sessioner",
     "certificates": "Certifikater",
-    "signOut": "Log ud"
+    "signOut": "Log ud",
+    "vpn": "VPN"
   },
   "launch": {
     "homeDirectory": "Hjem-mappe",
@@ -129,7 +130,33 @@
     "sessionStarting": "Sessionen starter — den åbnes, så snart den er klar.",
     "sessionReady": "Sessionen er klar.",
     "sessionReadyOpenFromList": "Sessionen er klar — åbn den fra sessionsoversigten.",
-    "popupBlocked": "Session startet — browseren blokerede den nye fane. Åbn den fra den fremhævede række i sessionslisten."
+    "popupBlocked": "Session startet — browseren blokerede den nye fane. Åbn den fra den fremhævede række i sessionslisten.",
+    "useMyVpn": "Brug min VPN",
+    "vpnNotConfigured": "Der er endnu ikke konfigureret en VPN. Tilføj én for at starte gennem din egen WireGuard-tunnel.",
+    "addVpn": "Tilføj en VPN"
+  },
+  "vpn": {
+    "title": "VPN",
+    "subtitle": "Medbring din egen WireGuard-tunnel. Indsæt en .conf eller udfyld felterne. Din private nøgle opbevares kun på serveren og monteres i dine sessioner — den vises aldrig i grænsefladen eller i sessionslisten.",
+    "configuredAs": "Konfigureret: {label}",
+    "keyStored": "En privat nøgle er opbevaret.",
+    "noKey": "Ingen privat nøgle er opbevaret endnu.",
+    "label": "Label (valgfrit)",
+    "orPasteConf": "Eller indsæt en WireGuard .conf",
+    "confHint": "Hvis du indsætter en .conf, bruges den som den er, og felterne nedenfor ignoreres.",
+    "endpoint": "Endepunkt",
+    "peerKey": "Peers offentlige nøgle",
+    "allowedIps": "Tilladte IP-adresser",
+    "address": "Grænsefladeadresse (valgfrit)",
+    "privateKey": "Privat nøgle (ved først tilføjelse eller rotation)",
+    "privateKeyHint": "Lad feltet stå tomt for at beholde den aktuelt opbevarede nøgle.",
+    "keyRequired": "En privat nøgle er påkrævet — indsæt en .conf, der indeholder den, eller indtast den nedenfor.",
+    "save": "Gem",
+    "delete": "Slet",
+    "saved": "VPN gemt.",
+    "deleted": "VPN fjernet.",
+    "deleteConfirm": "Fjerner du din VPN-konfiguration og dens opbevarede private nøgle?",
+    "visibilityNote": "Bemærk: alle, der kan køre exec i en app, der er startet gennem denne VPN, kan læse din nøgle."
   },
   "password": {
     "title": "Skift adgangskode",

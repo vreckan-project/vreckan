@@ -12,3 +12,4 @@
 pub mod catalog;
 pub mod docker_provider;
 pub mod selkies_liveness;
+pub mod vpn;

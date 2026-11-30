@@ -1501,6 +1501,7 @@ async fn launch_from_storage(
         req.wayland_mode,
         None,
         true,
+        false,
     )
     .await
     {

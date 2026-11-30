@@ -101,6 +101,8 @@ pub const SETTING_DEFINITIONS: &[SettingDef] = &[
     SettingDef { name: "acme_dns_provider", type_: "str", default: "cloudflare", help: "DNS-01 provider used for validation when acme_auth is not 'http-01': cloudflare, route53, digitalocean, linode, azure, google, alibaba, godaddy, tencent, huawei, cloudns." },
     SettingDef { name: "acme_cloudflare_zone_id", type_: "str", default: "", help: "Cloudflare zone ID for the domain's zone. Leave blank to auto-discover it from the API token." },
     SettingDef { name: "acme_dns_provider_config", type_: "str", default: "", help: "JSON object with credentials for the selected DNS provider (e.g. {\"hosted_zone_id\":\"Z...\"} for route53, {\"api_token\":\"...\",\"domain\":\"example.com\"} for digitalocean)." },
+    // --- BYOVPN (ANT-850) ---
+    SettingDef { name: "byovpn_secrets_dir", type_: "str", default: "/data/secrets/byovpn", help: "Owner-only directory holding per-user BYOVPN WireGuard private keys (each written 0600, never in the DB or the API). Launch-time wg0.conf files generated for a session are staged here 0400 and mounted read-only into the container." },
 ];
 
 /// Parse a raw string into a setting value according to its declared type.
@@ -198,6 +200,8 @@ pub struct Settings {
     pub acme_dns_provider: String,
     pub acme_cloudflare_zone_id: String,
     pub acme_dns_provider_config: String,
+    /// Owner-only directory for per-user BYOVPN private keys (ANT-850).
+    pub byovpn_secrets_dir: String,
 }
 
 /// The outcome of reading one key from the `app_settings` table, splitting the
@@ -331,6 +335,7 @@ impl Settings {
             acme_dns_provider: get("acme_dns_provider"),
             acme_cloudflare_zone_id: get("acme_cloudflare_zone_id"),
             acme_dns_provider_config: get("acme_dns_provider_config"),
+            byovpn_secrets_dir: get("byovpn_secrets_dir"),
         }
     }
 
@@ -411,6 +416,7 @@ impl Settings {
             "acme_dns_provider" => self.acme_dns_provider.clone(),
             "acme_cloudflare_zone_id" => self.acme_cloudflare_zone_id.clone(),
             "acme_dns_provider_config" => self.acme_dns_provider_config.clone(),
+            "byovpn_secrets_dir" => self.byovpn_secrets_dir.clone(),
             "tls_http_redirect_enabled" => self.tls_http_redirect_enabled.to_string(),
             _ => return None,
         })

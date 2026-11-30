@@ -92,7 +92,8 @@
     "backup": "バックアップ",
     "sessions": "セッション",
     "certificates": "証明書",
-    "signOut": "ログアウト"
+    "signOut": "ログアウト",
+    "vpn": "VPN"
   },
   "launch": {
     "homeDirectory": "ホームディレクトリ",
@@ -129,7 +130,33 @@
     "sessionStarting": "セッションを開始中です — 準備ができたら自動的に開かれます。",
     "sessionReady": "セッションの準備ができました。",
     "sessionReadyOpenFromList": "セッションの準備ができました — セッション一覧から開いてください。",
-    "popupBlocked": "セッションが開始されました — ブラウザーが新しいタブをブロックしました。セッションリストのハイライトされた行から開いてください。"
+    "popupBlocked": "セッションが開始されました — ブラウザーが新しいタブをブロックしました。セッションリストのハイライトされた行から開いてください。",
+    "useMyVpn": "自分の VPN を使用する",
+    "vpnNotConfigured": "VPN はまだ設定されていません。自分の WireGuard チャンネル経由で起動するには設定を追加してください。",
+    "addVpn": "VPN を追加"
+  },
+  "vpn": {
+    "title": "VPN",
+    "subtitle": "自分の WireGuard チャンネルを持ち込んでください。.conf を貼り付けるか、各フィールドに入力してください。秘密鍵はサーバー上にのみ保存され、あなたのセッションにマウントされます — UI やセッション一覧に表示されることはありません。",
+    "configuredAs": "設定済み: {label}",
+    "keyStored": "秘密鍵が保存されています。",
+    "noKey": "まだ秘密鍵は保存されていません。",
+    "label": "ラベル（任意）",
+    "orPasteConf": "または WireGuard .conf を貼り付け",
+    "confHint": ".conf を貼り付けた場合はそのまま使用され、以下のフィールドは無視されます。",
+    "endpoint": "エンドポイント",
+    "peerKey": "ピアの公開鍵",
+    "allowedIps": "許可された IP",
+    "address": "インターフェースアドレス（任意）",
+    "privateKey": "秘密鍵（初回追加またはローテーション時のみ）",
+    "privateKeyHint": "現在保存されている鍵を保持する場合は空にしてください。",
+    "keyRequired": "秘密鍵が必要です — それを含む .conf を貼り付けた場合、または以下に入力してください。",
+    "save": "保存",
+    "delete": "削除",
+    "saved": "VPN を保存しました。",
+    "deleted": "VPN を削除しました。",
+    "deleteConfirm": "VPN の設定とその保存された秘密鍵を削除しますか？",
+    "visibilityNote": "注意: この VPN 経由で起動したアプリで exec できる人は誰でも、あなたの秘密鍵を読めます。"
   },
   "password": {
     "title": "パスワードを変更",
