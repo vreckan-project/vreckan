@@ -286,7 +286,11 @@ async fn spin_up_postgres(marker_dir: &std::path::Path) -> (String, bollard::Doc
         .expect("connect docker for postgres");
     // Pull postgres:16 if the daemon doesn't have it yet (fresh runners);
     // creating a container from a missing image is a hard 404.
-    if client.inspect_image("postgres:16").await.is_err() {
+    if client
+        .inspect_image("postgres:16", None::<bollard::query_parameters::InspectImageOptions>)
+        .await
+        .is_err()
+    {
         let options = CreateImageOptions {
             from_image: Some("postgres:16".to_string()),
             ..Default::default()
