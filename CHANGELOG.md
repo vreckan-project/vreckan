@@ -9,6 +9,54 @@ is committed normally in `vreckan`. The changelog is the authoritative
 record of what shipped in each release — see
 [`docs/release.md`](./docs/release.md) for the conventions.
 
+## 2026-11-30 — v0.13.0: BYOVPN — bring-your-own WireGuard VPN (ANT-850)
+
+- **New: BYOVPN — route any app through the user's own WireGuard tunnel**
+  (ANT-850, PR #323; the first user-facing feature release of the Rust
+  port — hence the minor bump to v0.13.0). The web client gains a
+  dedicated **VPN panel** (sidebar button, plus "Add a VPN" from the
+  launch modal): paste or upload a WireGuard client `.conf`, get a
+  parsed preview with the private/peer keys **masked**, then **Save key
+  to store** / **Replace** / **Revoke**. The launch modal gains a
+  **"Use my VPN"** opt-in toggle, and opted-in apps carry a **VPN chip**
+  on the app card and the active-session row. A visibility note
+  ("anyone who can exec into an app launched through this VPN can read
+  your key") is shown in the UI. All strings ship in all 18 locales
+  (i18n parity check green).
+- **Key handling — the private key never touches the DB or the API**
+  (the 2026-11-09 security sign-off conditions, all enforced): the
+  non-secret profile lives in the new `vpn_configs` table (registered in
+  the backup/restore column tracking), while the private key is an
+  owner-only `0600` file under a `0700` secrets dir (default
+  `/data/secrets/byovpn`, new `VRECKAN_BYOVPN_SECRETS_DIR` setting) and
+  is **never passed via `DOCKER_ENV`**. At launch, an opted-in session
+  gets a per-session `0400 wg0.conf` staged in the secret store and
+  bind-mounted read-only at `/etc/wireguard/wg0.conf`
+  (`VRECKAN_VPN=1`); the staged conf is removed on session stop.
+  **Fail-closed:** launching with the toggle on but no saved profile/key
+  returns `400` instead of silently going direct.
+- **Operator docs:** `docs/ops.md` gains section 9 (secret-store layout,
+  launch delivery, fail-closed behavior, rotation/revocation, backup
+  notes) and the `/data` layout note; README Key Features lists BYOVPN.
+  **Known limitation (tracked follow-up, not fixed here):** tunnel
+  bring-up inside the container (`wg-quick up wg0`) still depends on
+  the app image shipping WireGuard tooling — the stock
+  `lscr.io/linuxserver/*` app images don't yet, so the first real
+  tunnels will run on images that include the tooling; the
+  `DOCKER_MODS`-based install for the stock image set is the tracked
+  follow-up. The `.conf` parser also still drops `PreSharedKey` lines
+  (tracked parser gap — PSK-only tunnels won't parse yet).
+- **curve25519-dalek 5.0.0 → 5.1.0** (RUSTSEC-2026-0620 — scalar
+  multiplication arithmetic bug in the AVX-512 backend; ANT-1505,
+  PR #321). Lockfile-only change; the advisory affects the AVX-512
+  backend only and no AVX-512 code path is used in this build, so it is
+  a forward-looking bump, not a behavior change — operator-transparent.
+- **Docs freshness sweep** (ANT-1462, PR #320): setup guide now tracks
+  the current release, trusted-proxy / `X-Forwarded-Host` gate behavior
+  documented across README/docs/`.env.example`, orphaned Platform
+  section dropped from `.env.example`, `acme_renew_check_hours` 1–24 h
+  clamp (ANT-878) noted in `docs/api.md`.
+
 ## 2026-11-25 — base-image bump + AWS SDK cache refresh + runtime libzstd security fix
 
 - **The build base advanced to the 2026-11-24 10:36 PM MST bake**
