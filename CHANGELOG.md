@@ -9,6 +9,40 @@ is committed normally in `vreckan`. The changelog is the authoritative
 record of what shipped in each release — see
 [`docs/release.md`](./docs/release.md) for the conventions.
 
+## 2026-12-01 — base-image bump + no app-source changes since v0.13.0
+
+- **The build base advanced to the 2026-12-01 bake**
+  (`vreckan-base-build` `sha256:d26890859334…` →
+  `sha256:682cbe33b179…`; `.base-image-digest` and the `Dockerfile`
+  build-stage `FROM` re-pointed together, ANT-277). The re-bake is
+  **lockfile-driven** — `vreckan.dep-digest` `27390903…` →
+  `eff18e4d…` — bringing the base's warm crates.io cache in line with the
+  one dependency move that reached `main` between the 2026-11-24 bake
+  and v0.13.0: `curve25519-dalek 5.0.0 → 5.1.0` (RUSTSEC-2026-0620 —
+  scalar-multiplication arithmetic bug in the AVX-512 backend, PR #321 /
+  ANT-1505). No other external crate changed in that range; the lockfile's
+  only other delta is the workspace members' own `0.12.24 → 0.13.0`
+  version lines, which the dep-hash normalizes away. Toolchain unchanged:
+  Rust 1.99.1, parent `rust:1.99.1-slim` still at `sha256:f6c4a35d…`.
+  The bake also carries workflow `main` at bake time
+  (`vreckan.workflow-sha` `d9b3b5f9…` → `66e7a055…`): the sccache
+  self-heal fix (ANT-1513) — a BuildKit layer-cache hit skips the `RUN`
+  chown, so the cached heal was a no-op on re-pruned hosts (worker04
+  runs 1990/1996 `EACCES`), and the same `--no-cache` heal is added to
+  `release-rust` (the v0.12.26 run 1993 died in `aws-lc-sys`
+  `sccache cc`) — the next build/nightly runs self-heal the root-owned
+  sccache BuildKit cache mount. The no-baked-`CARGO_BUILD_JOBS` caveat
+  keeps standing (ANT-1040) — ad-hoc `docker run` dev sessions should
+  keep passing `-e CARGO_BUILD_JOBS=4`.
+- **No app-source changes since v0.13.0** — `git log v0.13.0..HEAD` is
+  empty (v0.13.0, the BYOVPN feature release, was cut 2026-11-30
+  5:06 PM MST), so this release is the base re-point above and nothing
+  else. The version number is assigned by the per-push source gate on
+  merge (ANT-1050): `.base-image-digest` and `Dockerfile` are source
+  paths, so this merge auto-assigns the next patch number and the
+  `bump-and-tag` path auto-cuts the tag + release — no `VERSION` /
+  `Cargo.toml` / `Cargo.lock` change in this PR.
+
 ## 2026-11-30 — v0.13.0: BYOVPN — bring-your-own WireGuard VPN (ANT-850)
 
 - **New: BYOVPN — route any app through the user's own WireGuard tunnel**
