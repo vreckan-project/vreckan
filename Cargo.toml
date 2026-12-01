@@ -113,7 +113,7 @@ der = "0.8"
 jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 
 # Docker Engine API
-bollard = "0.21"
+bollard = "0.22"
 
 # Outbound HTTP (app stores, health checks, OIDC transport)
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls", "form"] }
