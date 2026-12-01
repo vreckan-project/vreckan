@@ -841,7 +841,7 @@ mod tests {
                 let txn = db_writer.conn.begin().await.unwrap();
                 txn.execute_raw(Statement::from_string(
                     backend,
-                    &format!(
+                    format!(
                         "UPDATE app_settings SET value = 'v{n}' WHERE key = 'dump_marker_a'"
                     ),
                 ))
@@ -849,7 +849,7 @@ mod tests {
                 .unwrap();
                 txn.execute_raw(Statement::from_string(
                     backend,
-                    &format!(
+                    format!(
                         "INSERT OR REPLACE INTO installed_apps (id, data) VALUES ('dump_marker', '{{\"n\": {n}}}') "
                     ),
                 ))

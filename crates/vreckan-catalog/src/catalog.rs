@@ -2513,7 +2513,11 @@ pub async fn launch_common(
                 "VPN key not found on the server.".to_string(),
             )
         })?;
-        let conf = crate::vpn::render_conf(&profile, &key);
+        // The peer PreSharedKey, when the tunnel is PSK-only (ANT-1538): it is
+        // stored owner-only in the secret store like the key and is threaded
+        // into the rendered conf; `None` for keyless tunnels.
+        let psk = crate::vpn::read_psk(settings, username);
+        let conf = crate::vpn::render_conf(&profile, &key, psk.as_deref());
         // File I/O off the reactor. `stage_session_conf` only needs the secrets
         // dir, so an owned `Settings` clone is moved into the 'static closure —
         // the outer `&Settings` borrow (tied to `state`) is not 'static enough
