@@ -48,7 +48,8 @@ pub struct VpnProfile {
     pub address: String,
 }
 
-/// The full parsed `.conf` (includes the secret `private_key`).
+/// The full parsed `.conf` (includes the secret `private_key` and, when the
+/// user's config carries one, the secret peer `psk`).
 #[derive(Clone, Debug, Default)]
 pub struct ParsedConf {
     pub endpoint: String,
@@ -56,6 +57,7 @@ pub struct ParsedConf {
     pub allowed_ips: String,
     pub address: String,
     pub private_key: String,
+    pub psk: String,
 }
 
 /// A WireGuard profile has at least one peer; `AllowedIPs` defaults to
@@ -114,6 +116,7 @@ pub fn parse_conf(text: &str) -> Result<ParsedConf, String> {
             ("peer", "publickey") => out.peer_public_key = val,
             ("peer", "allowedips") => out.allowed_ips = val,
             ("peer", "endpoint") => out.endpoint = val,
+            ("peer", "presharedkey") => out.psk = val,
             _ => {}
         }
     }
@@ -130,9 +133,11 @@ pub fn parse_conf(text: &str) -> Result<ParsedConf, String> {
 }
 
 /// Build a self-contained `wg0.conf` from the (non-secret) profile plus the
-/// private key. This is the file mounted read-only into the container; it is
-/// the single artifact the image boot mod needs to run `wg-quick up wg0`.
-pub fn render_conf(profile: &VpnProfile, private_key: &str) -> String {
+/// private key (and, when the user's tunnel is PSK-only, the peer `PreSharedKey`).
+/// This is the file mounted read-only into the container; it is the single
+/// artifact the image boot mod needs to run `wg-quick up wg0`. The PSK is `None`
+/// when the user's `.conf` carried no `PreSharedKey`.
+pub fn render_conf(profile: &VpnProfile, private_key: &str, psk: Option<&str>) -> String {
     let allowed = if profile.allowed_ips.trim().is_empty() {
         DEFAULT_ALLOWED_IPS
     } else {
@@ -150,6 +155,9 @@ pub fn render_conf(profile: &VpnProfile, private_key: &str) -> String {
     s.push_str(&format!("AllowedIPs = {allowed}\n"));
     s.push_str(&format!("Endpoint = {}\n", profile.endpoint.trim()));
     s.push_str("PersistentKeepalive = 25\n");
+    if let Some(p) = psk.map(str::trim).filter(|p| !p.is_empty()) {
+        s.push_str(&format!("PreSharedKey = {p}\n"));
+    }
     s
 }
 
@@ -218,6 +226,45 @@ pub fn delete_key(settings: &Settings, username: &str) {
     if path.exists() {
         if let Err(e) = std::fs::remove_file(&path) {
             warn!("could not delete BYOVPN key {}: {e}", path.display());
+        }
+    }
+}
+
+/// The per-user peer-PSK file path in the secret store. The PSK is a peer
+/// secret like the private key, so it lives owner-only (`0600`) next to it and
+/// is never persisted in the DB or the API.
+fn psk_file(settings: &Settings, username: &str) -> std::path::PathBuf {
+    let dir = std::path::Path::new(&settings.byovpn_secrets_dir);
+    dir.join(format!("{}.psk", sanitize_for_filename(username)))
+}
+
+/// Write (or rotate) the user's peer PSK in the secret store (`0600`).
+pub fn write_psk(settings: &Settings, username: &str, psk: &str) -> std::io::Result<()> {
+    let path = psk_file(settings, username);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        // Best effort: keep the secret-store directory owner-only too.
+        let _ = std::fs::set_permissions(parent, PermissionsExt::from_mode(0o700));
+    }
+    write_owner_only(&path, psk)
+}
+
+/// Read the user's peer PSK (`None` when unset). Trimmed so a trailing newline
+/// from the `.conf` does not leak into the rendered config.
+pub fn read_psk(settings: &Settings, username: &str) -> Option<String> {
+    let path = psk_file(settings, username);
+    std::fs::read_to_string(&path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Delete the user's peer-PSK file (best effort; a missing file is fine).
+pub fn delete_psk(settings: &Settings, username: &str) {
+    let path = psk_file(settings, username);
+    if path.exists() {
+        if let Err(e) = std::fs::remove_file(&path) {
+            warn!("could not delete BYOVPN PSK {}: {e}", path.display());
         }
     }
 }
@@ -358,10 +405,14 @@ pub async fn delete_profile(state: &AppState, username: &str) -> Result<(), sea_
 // HTTP handlers (E2EE-encrypted, token-authenticated; mounted under /api)
 // ---------------------------------------------------------------------------
 
-/// The non-secret view returned to the client (the key is never returned).
+/// The non-secret view returned to the client (the key and PSK are never
+/// returned; only booleans).
 #[derive(Serialize)]
 pub struct VpnStatus {
     pub has_key: bool,
+    /// A peer `PreSharedKey` is stored for this tunnel (the value itself is
+    /// never exposed through the API).
+    pub has_psk: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<VpnProfile>,
 }
@@ -384,6 +435,11 @@ pub struct VpnPutRequest {
     pub address: Option<String>,
     #[serde(default)]
     pub key: Option<String>,
+    /// An optional peer `PreSharedKey` (create/rotation). When a `.conf` is
+    /// provided and carries a PSK it wins; this field covers the explicit-field
+    /// form and PSK rotation. A blank value keeps the stored PSK (mirrors `key`).
+    #[serde(default)]
+    pub psk: Option<String>,
 }
 
 fn auth_error_response(e: &vreckan_auth::user_manager::UserError) -> Response {
@@ -402,12 +458,18 @@ pub async fn get_vpn(State(state): State<AppState>, headers: HeaderMap) -> Respo
     };
     let uname = user.record.username;
     let has_key = read_key(&state.settings, &uname).is_some();
+    let has_psk = read_psk(&state.settings, &uname).is_some();
     let profile = load_profile(&state, &uname).await;
     e2ee::encrypt_response(
         &state,
         &headers,
         StatusCode::OK,
-        serde_json::to_value(&VpnStatus { has_key, profile }).unwrap_or_default(),
+        serde_json::to_value(&VpnStatus {
+            has_key,
+            has_psk,
+            profile,
+        })
+        .unwrap_or_default(),
     )
     .await
 }
@@ -527,6 +589,38 @@ pub async fn put_vpn(
         .await;
     }
 
+    // The peer PreSharedKey: from the .conf, or an explicit `psk` (create/
+    // rotation). Fail closed — if a PSK is supplied but cannot be stored in the
+    // secret store, do not save the profile (a PSK-only tunnel would otherwise
+    // come up broken with no signal). A `.conf` that carries no PSK clears a
+    // previously stored one; explicit-field edits without a PSK keep it.
+    let incoming_psk = if !parsed.psk.trim().is_empty() {
+        Some(parsed.psk.trim().to_string())
+    } else {
+        req.psk.as_deref().map(|k| k.trim().to_string()).filter(|k| !k.is_empty())
+    };
+    if let Some(p) = &incoming_psk {
+        if let Err(e) = write_psk(&state.settings, &uname, p) {
+            warn!("[{uname}] Failed to write BYOVPN PSK: {e}");
+            return e2ee::encrypt_response(
+                &state,
+                &headers,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "detail": "Failed to store the VPN pre-shared key." }),
+            )
+            .await;
+        }
+    } else if req
+        .config
+        .as_deref()
+        .map(|c| !c.trim().is_empty())
+        .unwrap_or(false)
+        && read_psk(&state.settings, &uname).is_some()
+    {
+        delete_psk(&state.settings, &uname);
+    }
+    let has_psk = read_psk(&state.settings, &uname).is_some();
+
     // Derive the label: an explicit one wins; otherwise the endpoint host.
     let label = match &req.label {
         Some(l) if !l.trim().is_empty() => l.trim().to_string(),
@@ -560,6 +654,7 @@ pub async fn put_vpn(
         StatusCode::OK,
         serde_json::to_value(&VpnStatus {
             has_key: true,
+            has_psk,
             profile: Some(profile),
         })
         .unwrap_or_default(),
@@ -567,7 +662,8 @@ pub async fn put_vpn(
     .await
 }
 
-/// `DELETE /api/vpn` — revoke the caller's VPN (key file + profile row).
+/// `DELETE /api/vpn` — revoke the caller's VPN (key file + PSK file + profile
+/// row).
 pub async fn delete_vpn(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -580,6 +676,7 @@ pub async fn delete_vpn(
     let uname = user.record.username;
     let _ = e2ee::decrypt_request_body(&state, &headers, body).await;
     delete_key(&state.settings, &uname);
+    delete_psk(&state.settings, &uname);
     if let Err(e) = delete_profile(&state, &uname).await {
         warn!("[{uname}] Failed to delete BYOVPN profile: {e}");
         return e2ee::encrypt_response(
@@ -597,6 +694,7 @@ pub async fn delete_vpn(
         StatusCode::OK,
         serde_json::to_value(&VpnStatus {
             has_key: false,
+            has_psk: false,
             profile: None,
         })
         .unwrap_or_default(),
@@ -610,4 +708,78 @@ pub fn vpn_router() -> Router<AppState> {
         "/vpn",
         get(get_vpn).put(put_vpn).delete(delete_vpn),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_conf() -> &'static str {
+        "[Interface]
+Address = 10.66.0.2/32
+PrivateKey = aaaa-bbbb-cccc-dddd
+
+[Peer]
+PublicKey = eeee-ffff-0000-1111
+AllowedIPs = 0.0.0.0/0
+Endpoint = vpn.example.com:51820
+"
+    }
+
+    #[test]
+    fn parse_conf_reads_required_fields() {
+        let p = parse_conf(sample_conf()).unwrap();
+        assert_eq!(p.endpoint, "vpn.example.com:51820");
+        assert_eq!(p.peer_public_key, "eeee-ffff-0000-1111");
+        assert_eq!(p.address, "10.66.0.2/32");
+        assert_eq!(p.private_key, "aaaa-bbbb-cccc-dddd");
+        // No PSK in the sample: the field is empty, not silently "keyless".
+        assert_eq!(p.psk, "");
+    }
+
+    #[test]
+    fn parse_conf_reads_presharedkey() {
+        let conf = format!(
+            "{}PreSharedKey = psk-1234\n",
+            sample_conf()
+        );
+        let p = parse_conf(&conf).unwrap();
+        // A PreSharedKey line is now captured rather than dropped.
+        assert_eq!(p.psk, "psk-1234");
+    }
+
+    #[test]
+    fn parse_conf_still_requires_key() {
+        let no_key = "[Peer]\nPublicKey = eeee-ffff-0000-1111\nEndpoint = vpn.example.com:51820\n";
+        assert!(parse_conf(no_key).is_err());
+    }
+
+    fn sample_profile() -> VpnProfile {
+        VpnProfile {
+            label: "Test".into(),
+            endpoint: "vpn.example.com:51820".into(),
+            peer_public_key: "eeee-ffff-0000-1111".into(),
+            allowed_ips: "0.0.0.0/0".into(),
+            address: "10.66.0.2/32".into(),
+        }
+    }
+
+    #[test]
+    fn render_conf_omits_psk_when_none() {
+        let s = render_conf(&sample_profile(), "aaaa-bbbb-cccc-dddd", None);
+        assert!(s.contains("[Peer]"));
+        assert!(!s.contains("PreSharedKey"));
+    }
+
+    #[test]
+    fn render_conf_includes_psk_when_provided() {
+        let s = render_conf(&sample_profile(), "aaaa-bbbb-cccc-dddd", Some("psk-1234"));
+        assert!(s.contains("PreSharedKey = psk-1234"));
+    }
+
+    #[test]
+    fn render_conf_ignores_blank_psk() {
+        let s = render_conf(&sample_profile(), "aaaa-bbbb-cccc-dddd", Some("  "));
+        assert!(!s.contains("PreSharedKey"));
+    }
 }
