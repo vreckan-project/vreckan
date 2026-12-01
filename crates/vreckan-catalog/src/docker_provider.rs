@@ -26,7 +26,9 @@ use bollard::models::{
     ContainerCreateBody, DeviceMapping, DeviceRequest, HostConfig, Mount, MountType,
     NetworkingConfig, RestartPolicy, RestartPolicyNameEnum, ResourcesUlimits,
 };
-use bollard::query_parameters::{CreateContainerOptions, CreateImageOptions, StopContainerOptions};
+use bollard::query_parameters::{
+    CreateContainerOptions, CreateImageOptions, InspectImageOptions, StopContainerOptions,
+};
 use base64::Engine;
 use bollard::Docker;
 use futures_util::StreamExt;
@@ -263,7 +265,7 @@ impl DockerProvider {
     /// its `sha256:` prefix) truncated to 12 chars (ANT-269).
     /// Mirrors `get_local_image_info`.
     pub async fn get_local_image_info(&self, image_name: &str) -> Option<Value> {
-        match self.client.inspect_image(image_name).await {
+        match self.client.inspect_image(image_name, None::<InspectImageOptions>).await {
             Ok(img) => {
                 let id = img.id.clone().unwrap_or_default();
                 Some(serde_json::json!({
@@ -476,7 +478,7 @@ impl DockerProvider {
             .to_string();
 
         // Ensure the image is present locally, pulling it if not.
-        if self.client.inspect_image(&image).await.is_err() {
+        if self.client.inspect_image(&image, None::<InspectImageOptions>).await.is_err() {
             info!("[{session_id}] Image '{image}' not found locally, pulling...");
             self.pull_image(&image, None).await?;
         }

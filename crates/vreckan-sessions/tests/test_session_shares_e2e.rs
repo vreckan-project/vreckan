@@ -36,7 +36,11 @@ async fn docker_available() -> Option<bollard::Docker> {
 /// Pull the image when missing; false when the daemon has no image and
 /// cannot pull it (offline runner).
 async fn ensure_image(client: &bollard::Docker) -> bool {
-    if client.inspect_image(FIREFOX_IMAGE).await.is_ok() {
+    if client
+        .inspect_image(FIREFOX_IMAGE, None::<bollard::query_parameters::InspectImageOptions>)
+        .await
+        .is_ok()
+    {
         return true;
     }
     use futures_util::StreamExt;

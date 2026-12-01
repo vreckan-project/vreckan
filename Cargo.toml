@@ -27,7 +27,7 @@ resolver = "2"
 # Single version shared by all six workspace crates via
 # `version = { workspace = true }` (Candidate C split, ANT-770). Bumped
 # 0.10.7 -> 0.11.0 for the v0.11.0 cut that ships the split (ANT-775).
-version = "0.13.1"
+version = "0.13.2"
 edition = "2021"
 license = "MPL-2.0"
 
@@ -113,7 +113,7 @@ der = "0.8"
 jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 
 # Docker Engine API
-bollard = "0.21"
+bollard = "0.22"
 
 # Outbound HTTP (app stores, health checks, OIDC transport)
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls", "form"] }
