@@ -799,11 +799,13 @@ endpoint, peer public key, allowed IPs, interface address) is a `vpn_configs`
 DB row — it survives DB backup/restore. The **private key is never in the DB
 or the API**: it is an owner-only `0600` file under
 `VRECKAN_BYOVPN_SECRETS_DIR` (default `/data/secrets/byovpn`, created `0700`),
-named after the sanitized username — the same on-disk secret-store mechanism
-the E2EE server key uses. Because the default directory is inside the data
-root, the usual `/data` backup covers it; if you override the setting to a
-path outside the data root, back up that path as well (the key is *not* in
-the DB dump).
+named `<sanitized-username>-<hash>` (a short hash of the raw username keeps
+near-colliding accounts from sharing a file) — the same on-disk secret-store
+mechanism the E2EE server key uses. A backup is an *enumerated* set of paths
+(not a whole-`/data` tar) and the BYOVPN key directory is one of them, so the
+keys survive a restore alongside the `vpn_configs` rows in the DB dump; if you
+override the setting to a path outside the data root, the backup skips it —
+back up that path as well (the key is *not* in the DB dump).
 
 **Delivery at launch.** For an opted-in session the server renders the
 `wg0.conf` (profile + key), stages a per-session copy **`0400`** in the

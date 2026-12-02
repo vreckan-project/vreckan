@@ -119,6 +119,15 @@ fn collect_entries(
         PathBuf::from(&settings.autostart_cache_path),
         PathBuf::from(&settings.app_store_cache_path),
         ssl_dir,
+        // BYOVPN (ANT-850/ANT-1551): per-user WireGuard private keys + staged
+        // per-session wg0.conf live in the owner-only secrets dir. The default
+        // (/data/secrets/byovpn) sits under the data root but is NOT one of the
+        // paths the archive otherwise enumerates, so list it explicitly —
+        // otherwise a restore onto a fresh volume brings back the vpn_configs
+        // rows (DB dump) but not the keys, and launch fails closed with "VPN
+        // key not found on the server". The under-root + backup-dir guards
+        // below still apply (a dir moved outside the data root is skipped).
+        PathBuf::from(&settings.byovpn_secrets_dir),
     ];
     if include_user_data {
         candidates.push(PathBuf::from(&settings.storage_path));
