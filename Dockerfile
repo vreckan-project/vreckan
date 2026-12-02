@@ -1,4 +1,4 @@
-FROM repo.vreckanproject.com/vreckan/vreckan-base-build@sha256:682cbe33b17938091c7091356a67e8ac3dc864156a96e41f7aa933bb50ae40c2 AS build
+FROM repo.vreckanproject.com/vreckan/vreckan-base-build@sha256:4f60235327d20e0b7008ca9b49d45e0c96aa75f476306be4400b5820c3b2f0a0 AS build
 WORKDIR /app
 ENV RUSTC_WRAPPER=sccache
 ENV SCCACHE_DIR=/sccache

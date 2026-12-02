@@ -9,6 +9,48 @@ is committed normally in `vreckan`. The changelog is the authoritative
 record of what shipped in each release — see
 [`docs/release.md`](./docs/release.md) for the conventions.
 
+## 2026-12-02 — base-image bump + BYOVPN peer PreSharedKey no longer dropped
+
+- **The build base advanced to the 2026-12-02 bake**
+  (`vreckan-base-build` `sha256:682cbe33b179…` →
+  `sha256:4f60235327d2…`; `.base-image-digest` and the `Dockerfile`
+  build-stage `FROM` re-pointed together, ANT-277). The re-bake is
+  **lockfile-driven** — `vreckan.dep-digest` `eff18e4d…` →
+  `9f5c0176…` — bringing the base's warm crates.io cache in line with the
+  one dependency move that reached `main` after the 2026-12-01 bake:
+  `bollard 0.21.1 → 0.22.0` (PR #326 / ANT-1523, shipped in v0.13.1),
+  which pulled `bollard-stubs 1.53.1-rc.29.3.1 →
+  1.57.0-rc.29.10.0` and `base64 0.22.1 → 0.23.1` and dropped the
+  Windows-only `winapi*` transitives. No other external crate changed in
+  that range; the lockfile's only other delta is the workspace members'
+  own `0.13.0 → 0.13.2` version lines, which the dep-hash normalizes
+  away. Toolchain unchanged: Rust 1.99.1, parent `rust:1.99.1-slim`
+  still at `sha256:f6c4a35d…`. The bake also carries workflow `main` at
+  bake time (`vreckan.workflow-sha` `66e7a055…` → `417a3bd1…`): site
+  trivyignore libxml2 allowlist churn only (ANT-1525 / ANT-1527) — no
+  change to app-build behavior. The no-baked-`CARGO_BUILD_JOBS` caveat
+  keeps standing (ANT-1040) — ad-hoc `docker run` dev sessions should
+  keep passing `-e CARGO_BUILD_JOBS=4`.
+- **BYOVPN: peer `PreSharedKey` is parsed, stored, and rendered instead
+  of dropped** (PR #330 / ANT-1538) — a client `.conf` carrying a
+  `PreSharedKey` is no longer silently treated as keyless. The peer PSK
+  is captured by `parse_conf` and persisted owner-only (0600) in the
+  on-disk secret store next to the private key — **never in the DB or
+  the API** — and is threaded into `render_conf` as a `PreSharedKey`
+  peer line in the staged `wg0.conf` at launch. The `/api/vpn` status
+  now surfaces a non-secret `has_psk` boolean; `put_vpn` writes/rotates
+  the PSK and fails closed (500, no profile saved) when a supplied PSK
+  cannot be stored; a `.conf` without a PSK clears a previously stored
+  one (explicit-field edits without a PSK keep it), and `delete_vpn`
+  removes the PSK file.
+- **No other app-source changes since v0.13.2** — the only other commit
+  past the v0.13.2 tag is the BYOVPN image-dependent data-plane
+  limitation note (ANT-1539, docs). The version number is assigned by
+  the per-push source gate on merge (ANT-1050): `.base-image-digest` and
+  `Dockerfile` are source paths, so this merge auto-assigns the next
+  patch number and the `bump-and-tag` path auto-cuts the tag + release —
+  no `VERSION` / `Cargo.toml` / `Cargo.lock` change in this PR.
+
 ## 2026-12-01 — base-image bump + no app-source changes since v0.13.0
 
 - **The build base advanced to the 2026-12-01 bake**
