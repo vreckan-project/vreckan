@@ -1186,20 +1186,36 @@ jobs:
           AUTH_REMOTE="https://x-access-token:${GITEA_TOKEN}@${HOST}/$(echo "$GITEA_REPO" | sed 's#^/###').git"
           git remote remove gitea 2>/dev/null || true
           git remote add gitea "$AUTH_REMOTE"
-          # Push the tag AND the commit it points to (as main) in one shot. The
-          # Gitea release workflow clones `--branch <tag>`, which needs the
-          # commit to already be in the mirror. The mirror-and-trigger job
-          # force-pushes main in parallel, so THIS push must be forced too:
-          # an unforced push sends the advertised old value for its
-          # compare-and-swap lock, and if the parallel force-push lands in the
-          # gap the lock fails with "cannot lock ref ... incorrect old value
-          # provided" while the tag leg still lands (ANT-1149, v0.12.8: the
-          # skipped steps below then stranded the release). Forced, both jobs
-          # push the identical commit and the second landing is a true no-op —
-          # the race is gone. It also lets a re-cut tag (re-pointed to a new
-          # commit) re-land instead of failing with "already exists".
-          git push --force gitea "$TAG" "HEAD:refs/heads/main"
-          echo "Mirrored tag ${TAG} + main to Gitea"
+          # Push the TAG ONLY — the commit it points to rides along in the
+          # same push. An annotated tag references its commit, and `git push`
+          # transfers the tag object plus every object reachable from it, so
+          # the tagged commit (and its tree/blobs) lands in the mirror with
+          # the tag. release-rust.yml's fetch step selects that tag ref
+          # directly (`git clone --depth=1 --branch <tag>` from the mirror),
+          # so main's presence is irrelevant to the release clone. main is
+          # force-pushed by the sibling mirror-and-trigger job in this same
+          # run (both jobs land the identical commit), so main stays current
+          # without this step touching it.
+          #
+          # We deliberately do NOT also push main here. The old combined push
+          # (`"$TAG" "HEAD:refs/heads/main"`) raced the mirror force-push:
+          # even with `--force`, git advertises the locally-known old value
+          # for the main ref in its compare-and-swap lock, and Gitea rejects
+          # the CAS when the parallel force-push already moved main —
+          # "cannot lock ref refs/heads/main: is at <new> but expected <old>".
+          # The tag leg still lands, but the whole push exits non-zero, so
+          # `set -e` fails this step; Trigger Gitea release below carries
+          # `if: ... exists == 'false'` with no `always()`, so a failed prior
+          # step skips it — no release-rust run, and the tag sat without an
+          # image until a manual workflow_dispatch (ANT-1149, v0.12.8; recurred
+          # v0.13.3, ANT-1544). The forced push was assumed to make the second
+          # main landing a no-op; it is not — a forced push still CASes
+          # against the stale local value. Pushing the tag alone removes the
+          # main leg, so there is no competing CAS to lose. `--force` is
+          # retained so a re-cut tag (re-pointed to a new commit) re-lands
+          # instead of failing with "already exists".
+          git push --force gitea "$TAG"
+          echo "Mirrored tag ${TAG} to Gitea (main is force-pushed by mirror-and-trigger)"
 
       - name: Trigger Gitea release
         # The deterministic release trigger (ANT-1050). The tag is already in
