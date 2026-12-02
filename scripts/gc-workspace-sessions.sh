@@ -7,7 +7,12 @@
 #      older than --ttl-days (mtime) that are not the workspace of an active run.
 #   2. Orphaned worktrees: worktrees whose `.git` pointer is broken (its base
 #      repo is gone) or whose branch is merged into main / gone from the
-#      remotes — under agent workspaces and under the scratch root.
+#      remotes — under agent workspaces and under the scratch root. A
+#      worktree at or under a RUNNING container's bind mount is never
+#      reclaimed (ANT-1557): the live session sees the directory vanish out
+#      from under it — the 2026-12-02 run reclaimed bobverley's ANT-1548
+#      worktree out of the base clone that container ant-1548-scan had
+#      mounted at /app (ANT-1553).
 #   3. Orphaned named docker volumes (ANT-1002): volumes whose name matches
 #      --volume-prefix (default ant-) on the docker daemon, with no container
 #      (running or exited) mounting them, whose owning Paperclip issue
@@ -23,6 +28,12 @@
 #
 # Safety model (hard constraints from ANT-716):
 #   - The current run's own workspace (--cwd) is never reclaimed.
+#   - A worktree at or under a running container's bind mount source is
+#     never reclaimed (ANT-1557): the session in that container is live, and
+#     deleting the worktree from the base clone it is mounted from makes it
+#     vanish from the container's view mid-session. The mount list covers
+#     running containers only (an exited container holds no live writer).
+#     Docker unreachable = the in-use check cannot run = keep when in doubt.
 #   - Active runs/checkouts are detected via the Paperclip API (issue run ids,
 #     execution-workspace cwds). If the API is unreachable, candidates are
 #     KEPT ("when in doubt, keep") and the manifest says so.
@@ -166,6 +177,7 @@ API_NOTE="not attempted"
 VOLUME_NOTE="not attempted"
 BUILD_PRUNE_NOTE="not attempted"
 MOUNTS_OK=0                     # set 1 when docker mount sources were collected
+MOUNTS_NOTE="not attempted"     # manifest line for the worktree in-use check
 RECLAIM_COUNT=0
 KEEP_COUNT=0
 RECLAIM_HOST_SUDO_NOTE="rm failed; kept"   # last host-sudo attempt's keep reason
@@ -550,6 +562,19 @@ consider_worktree() {
       add_kept "$wt" "$size" "${age}d" "broken .git pointer but API unreachable; kept when in doubt"
       return 0
     fi
+    if (( MOUNTS_OK != 1 )); then
+      add_kept "$wt" "$size" "${age}d" "broken .git pointer but docker unreachable (in-use check impossible); kept when in doubt"
+      return 0
+    fi
+    if worktree_mounted_live "$wt_real"; then
+      # A running container holds a bind mount covering this worktree (the
+      # dev-container shape: the base clone mounted at /app) — a live
+      # session would lose the directory out from under it. Kept and flagged
+      # for manual review (ANT-1557: the 2026-12-02 run reclaimed
+      # bobverley's ANT-1548 worktree out of ant-1548-scan's /app mount).
+      add_kept "$wt" "$size" "${age}d" "broken .git pointer but bind-mounted by a running container (live session); kept for manual review"
+      return 0
+    fi
     run_salvage "$wt" "worktree-${scope}-$(basename "$wt")"
     local salvages="$NEW_SALVAGES"
     if (( DRY_RUN == 0 )); then
@@ -654,6 +679,16 @@ consider_worktree() {
   fi
   if (( API_OK == 0 )); then
     add_kept "$wt" "$size" "${age}d" "merged/gone branch but API unreachable; kept when in doubt"
+    return 0
+  fi
+  if (( MOUNTS_OK != 1 )); then
+    add_kept "$wt" "$size" "${age}d" "merged/gone branch ${branch} but docker unreachable (in-use check impossible); kept when in doubt"
+    return 0
+  fi
+  if worktree_mounted_live "$wt_real"; then
+    # Same hazard as the broken-pointer case (ANT-1557): the live dev
+    # session would lose the worktree directory out from under it.
+    add_kept "$wt" "$size" "${age}d" "merged/gone branch ${branch} but bind-mounted by a running container (live session); kept for manual review"
     return 0
   fi
 
@@ -805,6 +840,11 @@ sweep_worktrees() {
     done
   done
   scan_worktree_pointers "$SCRATCH_ROOT" "scratch"
+  if (( MOUNTS_OK == 1 )); then
+    MOUNTS_NOTE="ok ($(wc -l < "$TMP/mount-sources" 2>/dev/null || echo 0) live mount sources)"
+  else
+    MOUNTS_NOTE="in-use check unavailable (docker not queryable); worktree reclaims kept when in doubt"
+  fi
 }
 
 # --------------------------------------- orphaned ant-* volume sweep (3/4) --
@@ -1004,9 +1044,13 @@ issue_key_from_name() {
 # path space (HOST_DATA_ROOT -> SANDBOX_ROOT; sources outside that prefix
 # are kept as-is, so a daemon that already sees the sandbox's paths works
 # unchanged). One unique source per line in $1. Sets MOUNTS_OK=0 when the
-# daemon cannot be queried (the sweep then keeps "in doubt"). Only running
+# daemon cannot be queried (the sweeps then keep "in doubt"). Only running
 # containers matter: an exited container holds no live writer, so build
-# output under its mount is safe to prune.
+# output under its mount is safe to prune, and the worktree itself is safe
+# to reclaim (a deleted worktree under an exited container's mount is
+# invisible but nobody is working in it). Called once before sweep_worktrees
+# (ANT-1557: the worktree reclaims consult the same list); sweep_build_dirs
+# re-runs it so its verdicts reflect containers started in between.
 collect_mount_sources() {
   local out="$1" ids s mapped rc
   MOUNTS_OK=0
@@ -1049,7 +1093,8 @@ collect_mount_sources() {
 # lives under). Ancestor sources OUTSIDE the agent-workspace root are the
 # runtime's housing mounts (e.g. the paperclip container's data-root mount,
 # which covers every worktree without making any of them "in use") and do
-# not count.
+# not count. Consulted by the worktree sweep's reclaim paths (ANT-1557)
+# and by the build-dir prune.
 worktree_mounted_live() {
   local wt="$1" s
   [[ -s "$TMP/mount-sources" ]] || return 1
@@ -1215,6 +1260,7 @@ write_manifest() {
     echo "- Scratch root: ${SCRATCH_ROOT}"
     echo "- TTL: ${TTL_DAYS} days; worktree grace: ${GRACE_HOURS}h"
     echo "- API signals: ${API_NOTE}"
+    echo "- Worktree mount check (running containers): ${MOUNTS_NOTE}"
     echo "- Volumes (${DOCKER_BIN}, prefix ${VOLUME_PREFIX}, terminal ${VOLUME_TERMINAL_HOURS}h): ${VOLUME_NOTE}"
     echo "- Build-dir prune (target/, node_modules/ in terminal-issue worktrees): ${BUILD_PRUNE_NOTE}"
     echo
@@ -1255,6 +1301,10 @@ write_manifest() {
 
 # -------------------------------------------------------------------- main --
 collect_api_signals
+# The worktree sweep's reclaim paths need the running-container mount list
+# before they judge (ANT-1557). sweep_build_dirs re-collects for its own
+# verdicts so containers started in between are seen there too.
+collect_mount_sources "$TMP/mount-sources"
 sweep_sessions
 sweep_worktrees
 sweep_build_dirs

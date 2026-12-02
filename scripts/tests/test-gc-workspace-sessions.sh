@@ -66,7 +66,21 @@
 #                 workspace-scoped bind mount on the base repo (the
 #                 vreckan dev-container shape)
 #               -> target/ KEPT, "bind-mounted by a running container"
- 
+#
+# Broken-pointer / live-mount guard scenarios (ANT-1557):
+#   broken-free   : broken .git pointer (worktree metadata removed), no
+#                 running container mounts the base repo
+#               -> RECLAIMED, "broken .git pointer" (existing behavior must
+#                 be unchanged for worktrees no live container covers)
+#   broken-mounted: same broken pointer, but a RUNNING container carries a
+#                 workspace-scoped bind mount on the base repo (the
+#                 ant-1548-scan incident shape of the 2026-12-02 run)
+#               -> KEPT, "kept for manual review", directory intact
+#   merged-mounted: branch merged into main, worktree under a RUNNING
+#                 container's bind mount on the base repo
+#               -> KEPT, "kept for manual review" (the merged/gone reclaim
+#                 path carries the same hazard)
+
 set -u -o pipefail
 
 TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -212,10 +226,15 @@ case "${1:-}" in
   ps)
     case "${2:-}" in
       -q)
-        # Running container ids (ANT-1199 mount-source collection): one id
-        # per line in `fake-container-ids`; absent/empty -> no running
-        # containers.
-        cat "$fix/fake-container-ids" 2>/dev/null || true
+        # Running container ids (ANT-1199 mount-source collection; per-id
+        # running state since ANT-1557): one id per line in
+        # `fake-container-ids`; an id counts as RUNNING only when the
+        # fixture also carries `running-<id>` (a listed-but-exited container
+        # holds no live writer). `ps-down` makes the daemon query fail.
+        [[ -f "$fix/ps-down" ]] && exit 1
+        while IFS= read -r id; do
+          [[ -n "$id" && -f "$fix/running-$id" ]] && echo "$id"
+        done < "$fix/fake-container-ids" 2>/dev/null || true
         ;;
     esac
     # ... -aq --filter volume=<name>
@@ -228,9 +247,16 @@ case "${1:-}" in
     ;;
   inspect)
     # ... -f <fmt> <container-id>... — the GC passes the ids from
-    # `ps -q`; the fake ignores them and prints the bind sources of the
-    # modelled RUNNING containers (one per line in `fake-container-mounts`).
-    cat "$fix/fake-container-mounts" 2>/dev/null || true
+    # `ps -q`; the fake prints the bind source of each modelled container
+    # (lines of `<id> <source>` in `fake-container-mounts`; containers
+    # without a line contribute nothing).
+    shift
+    [[ "${1:-}" == -f ]] && shift 2
+    for id in "$@"; do
+      [[ -n "${id:-}" ]] || continue
+      awk -v i="$id" '$1 == i { $1=""; sub(/^ /,""); print; exit }' \
+        "$fix/fake-container-mounts" 2>/dev/null
+    done
     ;;
   system)
     # ... df -v
@@ -564,11 +590,57 @@ commit_in "$WT_BUILDMOUNTED" build-mounted.txt
 push_b "$S" build-mounted-branch
 mkdir -p "$WT_BUILDMOUNTED/target/release/deps"
 echo obj > "$WT_BUILDMOUNTED/target/release/deps/lib.a"
-# One running container whose only bind source is the build-mounted base
-# repo (sandbox-space path, so it is compared as-is; only worktrees under
-# that base count as "in use").
-printf 'c0ffee99\n' > "$FIXTURE/fake-container-ids"
-printf '%s\n' "$WSROOT/build-mounted" > "$FIXTURE/fake-container-mounts"
+# --- broken-pointer / live-mount guard scenarios (ANT-1557) ---
+# broken-free: the .git pointer is broken (the base's worktree metadata dir
+# is gone) and NO running container mounts the base repo -> the broken-
+# pointer reclaim path runs exactly as before (reclaim, salvage first).
+S="$(mk_base broken-free)"; WT_BROKENFREE="$(add_wt "$S" broken-free broken-free-branch)"
+commit_in "$WT_BROKENFREE" broken-free.txt
+push_b "$S" broken-free-branch
+rm -rf "$S/.git/worktrees/broken-free"
+echo dirty > "$WT_BROKENFREE/broken-free-dirty.txt"
+# broken-mounted: the incident shape of the 2026-12-02 run (ANT-1553):
+# broken pointer on a worktree sitting in the base clone that a RUNNING
+# container has bind-mounted (ant-1548-scan mounted bobverley's vreckan
+# base at /app) -> KEPT for manual review, not reclaimed out from under
+# the live session.
+S="$(mk_base broken-mounted)"; WT_BROKENMOUNTED="$(add_wt "$S" broken-mounted broken-mounted-branch)"
+commit_in "$WT_BROKENMOUNTED" broken-mounted.txt
+push_b "$S" broken-mounted-branch
+rm -rf "$S/.git/worktrees/broken-mounted"
+# merged-mounted: branch merged into main, worktree under a RUNNING
+# container's workspace-scoped bind mount on the base repo -> the
+# merged/gone reclaim path keeps it for manual review.
+S="$(mk_base merged-mounted)"; WT_MERGEDMOUNTED="$(add_wt "$S" merged-mounted merged-mounted-branch)"
+commit_in "$WT_MERGEDMOUNTED" merged-mounted.txt
+push_b "$S" merged-mounted-branch
+git -C "$S" merge -q --ff-only merged-mounted-branch
+push_b "$S" main
+# broken-unreach: broken pointer while the docker daemon query fails (the
+# fake `ps -q` exits 1 via the `ps-down` marker, created right before the
+# GC's second run) -> the in-use check cannot run, so the worktree is kept
+# when in doubt.
+S="$(mk_base broken-unreach)"; WT_BROKENUNREACH="$(add_wt "$S" broken-unreach broken-unreach-branch)"
+commit_in "$WT_BROKENUNREACH" broken-unreach.txt
+push_b "$S" broken-unreach-branch
+rm -rf "$S/.git/worktrees/broken-unreach"
+# Four modelled containers: c0ffee99 is the build-mounted base repo (the
+# ANT-1199 scenario); c0ffee98/c0ffee97/c0ffee96 are dev containers whose
+# base-clone bind mounts cover the broken-mounted / merged-mounted /
+# broken-unreach worktrees (ANT-1557). Sandbox-space paths, compared as-is;
+# only paths under each source count as "in use". An id counts as RUNNING
+# for the first GC run only when its `running-<id>` marker exists (an
+# exited container holds no live writer).
+printf 'c0ffee99\nc0ffee98\nc0ffee97\nc0ffee96\n' > "$FIXTURE/fake-container-ids"
+{
+  printf 'c0ffee99 %s\n' "$WSROOT/build-mounted"
+  printf 'c0ffee98 %s\n' "$WSROOT/broken-mounted"
+  printf 'c0ffee97 %s\n' "$WSROOT/merged-mounted"
+  printf 'c0ffee96 %s\n' "$WSROOT/broken-unreach"
+} > "$FIXTURE/fake-container-mounts"
+for id in c0ffee99 c0ffee98 c0ffee97 c0ffee96; do
+  touch "$FIXTURE/running-$id"
+done
 
 # Per-target reachability marker (see the fake ssh): only the host-unreach
 # worktree's host connection fails.
@@ -604,7 +676,9 @@ age_out "$WT_STALE" "$WT_UNPUSHED" "$WT_MERGED" "$WT_LIVE" \
   "$WT_NOREMOTES" "$WT_UNREACH" "$WT_DOUBT" "$WT_ACTIVE" \
   "$WT_HOSTSUDO" "$WT_HOSTUNREACH" \
   "$WT_BUILDDONE" "$WT_BUILDOPE" "$WT_BUILDTRACKED" \
-  "$WT_BUILDROOT" "$WT_BUILDACTIVE" "$WT_BUILDMOUNTED"
+  "$WT_BUILDROOT" "$WT_BUILDACTIVE" "$WT_BUILDMOUNTED" \
+  "$WT_BROKENFREE" "$WT_BROKENMOUNTED" "$WT_MERGEDMOUNTED" \
+  "$WT_BROKENUNREACH"
 # $WT_YOUNG intentionally keeps its fresh mtime.
 
 # --- stub API server ---
@@ -751,6 +825,20 @@ expect_kept "ANT-914/target" "$WT_BUILDACTIVE/target" "active match"
 expect_kept ANT-915 "$WT_BUILDMOUNTED" "not merged/gone"
 expect_kept "ANT-915/target" "$WT_BUILDMOUNTED/target" "bind-mounted by a running container"
 
+# --- broken-pointer / live-mount guard assertions (ANT-1557) ---
+# broken-free: unmounted broken-pointer worktree still reclaims (the guard
+# must not change behavior for worktrees no running container covers).
+expect_reclaimed broken-free "$WT_BROKENFREE" "broken .git pointer"
+# broken-mounted: the incident shape — the live bind mount on the base
+# clone keeps the broken-pointer worktree (manual-review flag).
+expect_kept broken-mounted "$WT_BROKENMOUNTED" "kept for manual review"
+# merged-mounted: the merged/gone reclaim path carries the same guard.
+expect_kept merged-mounted "$WT_MERGEDMOUNTED" "kept for manual review"
+# broken-unreach (first of two runs): its base clone is mounted by a
+# RUNNING container -> kept for manual review. The second run (daemon
+# down) reuses this worktree for the docker-unreachable keep.
+expect_kept broken-unreach "$WT_BROKENUNREACH" "kept for manual review"
+
 # Salvage-before-delete: the reclaimed stale worktree had uncommitted work;
 # the manifest's Salvage section must list the patch and it must exist.
 SALVAGE_LISTED="$(awk '/^## Salvage artifacts/,/^## Totals/' "$MANIFEST" | grep -c '^- /' || true)"
@@ -821,6 +909,67 @@ if [[ -n "$FREED" ]] && [[ "$FREED" -ge 10500000 ]]; then
   pass "totals: reclaimed volume bytes included in Bytes freed (${FREED})"
 else
   fail "totals: Bytes freed does not include the reclaimed volume: $(grep 'Bytes freed' "$MANIFEST" || echo 'missing')"
+fi
+
+# ------------------------------------------- second run: docker daemon down --
+# The `ps-down` marker makes the fake `ps -q` fail, so the GC cannot list
+# running containers and MOUNTS_OK stays 0. Every worktree whose verdict
+# would otherwise be "reclaim" must now be kept when in doubt. The first
+# run already reclaimed the reclaimable-and-unmounted worktrees, so the
+# three surviving candidates (broken-mounted, broken-unreach,
+# merged-mounted) all hit the docker-unreachable keep path on re-judgment.
+touch "$FIXTURE/ps-down"
+SUMMARY2="$(
+  PATH="$FAKE_BIN:$PATH" \
+  BASH_ENV="$NOOP_BASHRC" \
+  PAPERCLIP_API_URL="http://127.0.0.1:${API_PORT}/api" \
+  PAPERCLIP_API_KEY=test \
+  PAPERCLIP_COMPANY_ID=test \
+  PAPERCLIP_RUN_ID=gc-test-run-2 \
+  FAKE_DOCKER_FIXTURE="$FIXTURE" \
+  FAKE_HOST_SUDO_FIXTURE="$HOSTFIX" \
+    bash "$GC" \
+    --workspace-root "$FIXTURE/workspaces" \
+    --scratch-root "$SCRATCH" \
+    --salvage-dir "$SCRATCH/salvage" \
+    --manifest-dir "$MANIFESTS" \
+    --cwd "$WT_ACTIVE" \
+    --docker-bin "$FAKE_BIN/docker" \
+    2>"$FIXTURE/gc-stderr-2"
+)" || {
+  echo "FAIL: second gc run exited non-zero:" >&2
+  cat "$FIXTURE/gc-stderr-2" >&2
+  exit 1
+}
+MANIFEST2="$(grep '^manifest: ' <<<"$SUMMARY2" | sed 's/^manifest: //')"
+if [[ ! -f "$MANIFEST2" ]]; then
+  echo "FAIL: second manifest not found at $MANIFEST2" >&2
+  echo "$SUMMARY2" >&2
+  exit 1
+fi
+reclaimed_rows2() { awk '/^## Reclaimed/,/^## Kept/' "$MANIFEST2"; }
+kept_rows2() { awk '/^## Kept/,/^## Salvage/' "$MANIFEST2"; }
+expect_kept2() { # name worktree-dir reason-substring
+  local name="$1" dir="$2" why="$3" row
+  row="$(kept_rows2 | grep -F "/${name}\`" || true)"
+  if [[ -n "$row" && "$row" == *"$why"* && -d "$dir" ]]; then
+    pass "${name}: 2nd run kept (${why}), directory intact"
+  else
+    [[ -n "$row" ]] || row="<absent from Kept section>"
+    fail "${name}: 2nd run expected KEPT (${why}); manifest row: ${row}"
+  fi
+}
+# All three are otherwise reclaimable (broken pointer or merged branch,
+# aged past grace, API still reachable) — with the daemon down the in-use
+# check cannot run, so they must be kept, not reclaimed.
+expect_kept2 broken-mounted "$WT_BROKENMOUNTED" "docker unreachable"
+expect_kept2 broken-unreach "$WT_BROKENUNREACH" "docker unreachable"
+expect_kept2 merged-mounted "$WT_MERGEDMOUNTED" "docker unreachable"
+# The manifest must say the mount check could not run.
+if grep -q 'unavailable' "$MANIFEST2"; then
+  pass "2nd run manifest: mount check marked unavailable"
+else
+  fail "2nd run manifest: mount check note not marked unavailable: $(grep -i 'mount' "$MANIFEST2" || echo 'missing')"
 fi
 
 echo
