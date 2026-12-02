@@ -36,7 +36,9 @@ RUN bundle install --quiet && jekyll build --quiet
 # and CVE-2026-88806 (libx11), so the nightly Trivy scan does not flag
 # them. CVE-2026-86144 (libxml2 2.13.9-r2, pulled in via
 # nginx-module-xslt) was allowlisted in vreckan-workflow's
-# `.trivy/site-trivyignore`; ANT-1526 bumps libxml2 in-image below.
+# `.trivy/site-trivyignore`; ANT-1526 bumps libxml2 in-image below. The
+# base's libcrypto3/libssl3 3.5.9-r0 is likewise bumped below (3.5.10-r0)
+# for the 2026-12-01 OpenSSL QUIC-path DoS CVEs (ANT-1556).
 FROM nginx:1.31.9-alpine@sha256:fb4658584bd9a916ffb6f6e365f97c25cfdb2923801f551ea08356e695f14ff7
 # alpine 3.24.4 ships libxml2 2.13.9-r2; bump to r5 for the libxml2 CVEs
 # fixed upstream (CVE-2026-86138, 86139, 86140, 86142, 86143, 11979, and the
@@ -44,6 +46,18 @@ FROM nginx:1.31.9-alpine@sha256:fb4658584bd9a916ffb6f6e365f97c25cfdb2923801f551e
 # 1.31.9-alpine bake (2026-11-19) and has no re-bake carrying r5, so the
 # bump lives here. Revisit at the next base re-pin. (ANT-1524/ANT-1526)
 RUN apk add --no-cache libxml2=2.13.9-r5
+# The base (newest upstream 1.31.9-alpine bake, 2026-11-19, alpine 3.24.4)
+# ships libcrypto3/libssl3 3.5.9-r0; bump both to 3.5.10-r0 for the OpenSSL
+# QUIC-path DoS CVEs the nightly scan-rust flagged on vreckan-site:latest
+# (Gitea run 2096, 2026-12-01): CVE-2026-107494 (fixed in 3.5.10-r0) and
+# CVE-2026-124709 (fixed in 3.5.9-r2). The served image runs HTTP/80 with
+# TLS termination and no QUIC listener, so real-world exposure is limited,
+# but per the house pattern (ANT-1525 stopgap -> ANT-1526 durable) we fix
+# in-image rather than allowlist when a fixed package exists. Pin both
+# packages so Trivy sees the fixed version for each. No re-bake of the
+# pinned base carries 3.5.10, so the bump lives here. Revisit at the next
+# base re-pin. (ANT-1556, from ANT-1548/ANT-1549)
+RUN apk add --no-cache libcrypto3=3.5.10-r0 libssl3=3.5.10-r0
 # The alpine base's conf.d default is overwritten by our COPY below
 # (the Ubuntu base needed a separate sites-enabled rm; alpine uses
 # conf.d only).
