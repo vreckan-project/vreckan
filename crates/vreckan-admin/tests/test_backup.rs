@@ -16,7 +16,7 @@
 mod common;
 
 use base64::Engine;
-use common::{build_state, SecureClient, TempDir};
+use common::{build_state, build_state_with, SecureClient, TempDir};
 use http::StatusCode;
 use sea_orm::EntityTrait;
 use serde_json::json;
@@ -759,6 +759,57 @@ async fn test_db_dump_restore_preserves_live_auth_tokens() {
             .collect::<Vec<_>>()
     );
     let _ = std::fs::remove_file(&dump_path);
+}
+
+/// The BYOVPN per-user WireGuard key directory (default `/data/secrets/byovpn`
+/// — under the data root, but not one of the other enumerated paths) must be
+/// included in the backup archive (ANT-1551). A restore onto a fresh volume
+/// returns the `vpn_configs` rows from the DB dump; without the key dir the
+/// `0600` key files are lost and launch fails closed with "VPN key not found
+/// on the server". The harness re-points the default (which points at the real
+/// `/data`) at the sandbox data root via `build_state_with`.
+#[tokio::test]
+async fn test_backup_includes_byovpn_secrets_dir() {
+    let _root = TempDir::new();
+    let mut sc = SecureClient::new(
+        build_state_with(_root.path(), |s| {
+            s.byovpn_secrets_dir = format!("{}/secrets/byovpn", s.data_root);
+        })
+        .await,
+    );
+    sc.http.login("admin", "admin1234").await;
+    sc.handshake().await;
+    // Drop a dummy per-user key into the (sandboxed) secrets dir.
+    let secrets_dir = std::path::Path::new(&sc.state.settings.byovpn_secrets_dir);
+    std::fs::create_dir_all(secrets_dir).unwrap();
+    std::fs::write(secrets_dir.join("alice.key"), "dummy-wireguard-key").unwrap();
+    let (status, body) = sc
+        .call(
+            "POST",
+            "/api/admin/backup/create",
+            Some(&json!({ "include_user_data": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body:?}");
+    let name = body.as_ref().unwrap()["name"].as_str().unwrap().to_string();
+    let names: Vec<String> = {
+        let raw = std::fs::read(backup_path(&sc, &name)).unwrap();
+        let mut gz = flate2::read::GzDecoder::new(std::io::Cursor::new(raw));
+        let mut archive = tar::Archive::new(&mut gz);
+        archive
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap().path().unwrap().to_string_lossy().to_string())
+            .collect()
+    };
+    assert!(
+        names.iter().any(|n| n == "secrets/byovpn" || n.starts_with("secrets/byovpn/")),
+        "the BYOVPN secrets dir must be enumerated into the backup: {names:?}"
+    );
+    assert!(
+        names.contains(&"secrets/byovpn/alice.key".to_string()),
+        "the per-user key file must be in the backup: {names:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

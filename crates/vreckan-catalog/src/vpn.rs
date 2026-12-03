@@ -28,6 +28,7 @@ use axum::{Json, Router};
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{ActiveValue, ConnectionTrait, EntityTrait, QueryTrait};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use vreckan_acme::e2ee;
@@ -64,8 +65,11 @@ pub struct ParsedConf {
 /// "everything" when a `.conf` omits it (the common split-tunnel-free case).
 const DEFAULT_ALLOWED_IPS: &str = "0.0.0.0/0, ::/0";
 
-/// Sanitize a username for use as a filename component (mirrors the catalog's
-/// `_sanitize_for_filename`).
+/// Sanitize a username for use as a filename *base* component (mirrors the
+/// catalog's `_sanitize_for_filename`). This is lossy — it lowercases, folds
+/// `_`/whitespace to `-`, drops other characters, and truncates at 50 chars —
+/// so it is only ever used as the human-readable prefix of a secret file name;
+/// [`secret_stem`] appends a hash so distinct usernames never collide.
 fn sanitize_for_filename(name: &str) -> String {
     let s = name.to_lowercase().trim().to_string();
     let s: String = s
@@ -82,6 +86,76 @@ fn sanitize_for_filename(name: &str) -> String {
     } else {
         s
     }
+}
+
+/// A collision-free filename stem for one user's secret file (ANT-1551).
+///
+/// [`sanitize_for_filename`] collapses distinct usernames onto the same base:
+/// usernames allow `[A-Za-z0-9_-]`, so `Foo_B` and `Foo-B` both yield `foo-b`,
+/// and `ALICE`/`alice` both yield `alice`. Two such accounts sharing a base
+/// would share one `<base>.key`/`<base>.psk` file — the later user's save
+/// overwrites the earlier user's private key, and the earlier user's tunnel
+/// then renders with the other user's key. Suffixing the base with the first
+/// 8 hex of `sha256(raw username)` makes the stem unique per account: the raw
+/// username is case-sensitive and the store is keyed on it, so any two
+/// distinct usernames hash to different 32-bit tags (collision is
+/// cryptographically unlikely for a realistic user population).
+fn secret_stem(username: &str) -> String {
+    let base = sanitize_for_filename(username);
+    let digest = Sha256::digest(username.as_bytes());
+    let hash: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+    format!("{base}-{hash}")
+}
+
+/// Resolve the on-disk path of a user's secret file, migrating a legacy
+/// (pre-ANT-1551) `<base>`-named file to the collision-free `<base>-<hash>`
+/// name on first access so an existing user keeps their key. `ext` is the file
+/// suffix without the dot (`"key"` / `"psk"`).
+///
+/// Migration is best effort: a colliding pair (`Foo_B`/`Foo-B`) shares a
+/// single legacy file, so a rename can only rescue one of them; the other
+/// finds no file and re-saves (its earlier key was already overwritten by the
+/// collision). For a non-colliding account the rename is a one-time move.
+fn migrate_secret_file(
+    dir: &std::path::Path,
+    username: &str,
+    ext: &str,
+) -> std::path::PathBuf {
+    let new_path = dir.join(format!("{}.{}", secret_stem(username), ext));
+    let legacy = dir.join(format!("{}.{}", sanitize_for_filename(username), ext));
+    if new_path.exists() {
+        // Already on the collision-free name: drop a stray legacy copy so a
+        // stale colliding file cannot linger.
+        if legacy.exists() {
+            if let Err(e) = std::fs::remove_file(&legacy) {
+                warn!(
+                    "could not remove stray BYOVPN {} file {}: {e}",
+                    ext,
+                    legacy.display()
+                );
+            }
+        }
+    } else if legacy.exists() {
+        // First access after the collision fix: move the pre-existing file to
+        // its new name, then re-tighten to owner-only.
+        if let Err(e) = std::fs::rename(&legacy, &new_path) {
+            warn!(
+                "could not migrate BYOVPN {} file {} to {}: {e}",
+                ext,
+                legacy.display(),
+                new_path.display()
+            );
+        } else if let Err(e) = std::fs::set_permissions(
+            &new_path,
+            PermissionsExt::from_mode(0o600),
+        ) {
+            warn!(
+                "could not tighten migrated {} to 0600: {e}",
+                new_path.display()
+            );
+        }
+    }
+    new_path
 }
 
 // ---------------------------------------------------------------------------
@@ -196,7 +270,7 @@ fn write_owner_only(path: &std::path::Path, content: &str) -> std::io::Result<()
 /// The per-user private-key file path in the secret store.
 fn key_file(settings: &Settings, username: &str) -> std::path::PathBuf {
     let dir = std::path::Path::new(&settings.byovpn_secrets_dir);
-    dir.join(format!("{}.key", sanitize_for_filename(username)))
+    migrate_secret_file(dir, username, "key")
 }
 
 /// Write (or rotate) the user's private key in the secret store (`0600`).
@@ -235,7 +309,7 @@ pub fn delete_key(settings: &Settings, username: &str) {
 /// is never persisted in the DB or the API.
 fn psk_file(settings: &Settings, username: &str) -> std::path::PathBuf {
     let dir = std::path::Path::new(&settings.byovpn_secrets_dir);
-    dir.join(format!("{}.psk", sanitize_for_filename(username)))
+    migrate_secret_file(dir, username, "psk")
 }
 
 /// Write (or rotate) the user's peer PSK in the secret store (`0600`).
@@ -781,5 +855,103 @@ Endpoint = vpn.example.com:51820
     fn render_conf_ignores_blank_psk() {
         let s = render_conf(&sample_profile(), "aaaa-bbbb-cccc-dddd", Some("  "));
         assert!(!s.contains("PreSharedKey"));
+    }
+
+    // --- secret-file naming (ANT-1551) ---
+
+    /// A throwaway secret-store dir keyed by `name` so parallel unit tests
+    /// never share a directory.
+    fn temp_secrets_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ant1551-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn settings_with_secrets_dir(dir: &std::path::Path) -> Settings {
+        let mut s = Settings::from_env();
+        s.byovpn_secrets_dir = dir.to_string_lossy().to_string();
+        s
+    }
+
+    #[test]
+    fn sanitize_collapses_case_and_separators() {
+        // The lossy base: these distinct usernames all collapse onto the same
+        // component — the exact collision the hash suffix exists to break.
+        assert_eq!(sanitize_for_filename("Foo_B"), "foo-b");
+        assert_eq!(sanitize_for_filename("Foo-B"), "foo-b");
+        assert_eq!(sanitize_for_filename("ALICE"), "alice");
+        assert_eq!(sanitize_for_filename("alice"), "alice");
+    }
+
+    #[test]
+    fn secret_stem_disambiguates_colliding_usernames() {
+        let a = secret_stem("Foo_B");
+        let b = secret_stem("Foo-B");
+        assert!(a.starts_with("foo-b-"));
+        assert!(b.starts_with("foo-b-"));
+        assert_ne!(a, b, "underscore/hyphen twins must not share a stem");
+
+        let c = secret_stem("ALICE");
+        let d = secret_stem("alice");
+        assert_ne!(c, d, "case-differing usernames must not share a stem");
+    }
+
+    #[test]
+    fn secret_stem_is_stable_and_well_formed() {
+        assert_eq!(secret_stem("Alice_1"), secret_stem("Alice_1"));
+        let stem = secret_stem("Alice_1");
+        let suffix = stem.strip_prefix("alice-1-").unwrap();
+        assert_eq!(suffix.len(), 8);
+        assert!(suffix.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn read_key_migrates_legacy_file() {
+        let dir = temp_secrets_dir("migrate-key");
+        let settings = settings_with_secrets_dir(&dir);
+        // A pre-ANT-1551 install stored the key at the plain `<base>.key`.
+        let legacy = dir.join(format!("{}.key", sanitize_for_filename("Alice_1")));
+        std::fs::write(&legacy, "legacy-key-value\n").unwrap();
+        // First read on the new code path migrates it and returns the value.
+        assert_eq!(read_key(&settings, "Alice_1").as_deref(), Some("legacy-key-value"));
+        let migrated = dir.join(format!("{}.key", secret_stem("Alice_1")));
+        assert!(migrated.exists(), "legacy key must be renamed to the collision-free name");
+        assert!(!legacy.exists(), "legacy key name must be gone after migration");
+        // The migrated file keeps its owner-only mode.
+        let mode = std::fs::metadata(&migrated)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn colliding_users_no_longer_share_a_key_file() {
+        let dir = temp_secrets_dir("collide-key");
+        let settings = settings_with_secrets_dir(&dir);
+        // Two accounts whose sanitized bases collide: before the fix the second
+        // save overwrote the first user's stored private key.
+        write_key(&settings, "Foo_B", "key-of-foo-under").unwrap();
+        write_key(&settings, "Foo-B", "key-of-foo-hyphen").unwrap();
+        assert_eq!(read_key(&settings, "Foo_B").as_deref(), Some("key-of-foo-under"));
+        assert_eq!(read_key(&settings, "Foo-B").as_deref(), Some("key-of-foo-hyphen"));
+        let fa = dir.join(format!("{}.key", secret_stem("Foo_B")));
+        let fb = dir.join(format!("{}.key", secret_stem("Foo-B")));
+        assert!(fa.exists() && fb.exists() && fa != fb);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn colliding_users_no_longer_share_a_psk_file() {
+        let dir = temp_secrets_dir("collide-psk");
+        let settings = settings_with_secrets_dir(&dir);
+        write_psk(&settings, "ALICE", "psk-of-alice-upper").unwrap();
+        write_psk(&settings, "alice", "psk-of-alice-lower").unwrap();
+        assert_eq!(read_psk(&settings, "ALICE").as_deref(), Some("psk-of-alice-upper"));
+        assert_eq!(read_psk(&settings, "alice").as_deref(), Some("psk-of-alice-lower"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
