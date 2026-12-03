@@ -9,6 +9,39 @@ is committed normally in `vreckan`. The changelog is the authoritative
 record of what shipped in each release — see
 [`docs/release.md`](./docs/release.md) for the conventions.
 
+## 2026-12-03 — base-image bump + no app-source changes since v0.13.4
+
+- **The build base advanced to the 2026-12-03 bake**
+  (`vreckan-base-build` `sha256:4f60235327d2…` →
+  `sha256:ec9b0774bd39…`; `.base-image-digest` and the `Dockerfile`
+  build-stage `FROM` re-pointed together, ANT-277). The re-bake is
+  **lockfile-driven** — `vreckan.dep-digest` `9f5c0176…` →
+  `bdaff96f…` — following the one dependency move that reached `main`
+  after the 2026-12-02 bake: `vreckan-catalog` gained a direct
+  `sha2 0.11.1` dependency (PR #335 / ANT-1551, shipped in v0.13.4 —
+  the secrets-dir backup and collision-free per-user WireGuard key
+  filenames hash with it). `sha2` was already in the crate graph as a
+  transitive dependency, so the base's warm crates.io cache needs no
+  new external crate — the dep-hash move is the workspace manifest
+  delta itself. The lockfile's only other delta is the workspace
+  members' own `0.13.2 → 0.13.4` version lines, which the dep-hash
+  normalizes away. Toolchain unchanged: Rust 1.99.1, parent
+  `rust:1.99.1-slim` still at `sha256:f6c4a35d…`. The bake carries the
+  same workflow `main` (`vreckan.workflow-sha` `417a3bd1…`, unchanged)
+  and moves `vreckan.source-sha` `c87d986c…` → `20dad3a3…` (the bake
+  now sits on v0.13.4's tip). The no-baked-`CARGO_BUILD_JOBS` caveat
+  keeps standing (ANT-1040) — ad-hoc `docker run` dev sessions should
+  keep passing `-e CARGO_BUILD_JOBS=4`.
+- **No app-source changes since v0.13.4** — `git log v0.13.4..HEAD` is
+  empty (v0.13.4, released 2026-12-03, is the per-push auto-bump
+  covering PR #335 / ANT-1551, PR #336 / ANT-1557, and PR #337 /
+  ANT-1558, plus the site runtime-stage fix PR #334 / ANT-1556). The
+  version number is assigned by the per-push
+  source gate on merge (ANT-1050): `.base-image-digest` and `Dockerfile`
+  are source paths, so this merge auto-assigns the next patch number
+  and the `bump-and-tag` path auto-cuts the tag + release — no
+  `VERSION` / `Cargo.toml` / `Cargo.lock` change in this PR.
+
 ## 2026-12-02 — base-image bump + BYOVPN peer PreSharedKey no longer dropped
 
 - **The build base advanced to the 2026-12-02 bake**
