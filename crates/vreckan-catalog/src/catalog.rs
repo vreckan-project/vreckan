@@ -1341,6 +1341,34 @@ pub fn translate_path_to_host(map: &HashMap<String, String>, internal_path: &str
     internal_path.to_string()
 }
 
+/// Add `NET_ADMIN` to an app's docker override `cap_add` (idempotent) so the
+/// BYOVPN bring-up can create the wireguard net device (ANT-1598). Merges with
+/// any caps an app template already declares rather than clobbering them.
+fn ensure_net_admin(app_config_dict: &mut Value) {
+    let obj = match app_config_dict.as_object_mut() {
+        Some(o) => o,
+        None => return,
+    };
+    let pc = obj
+        .entry("provider_config")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if let Value::Object(pc_map) = pc {
+        let ov = pc_map
+            .entry("docker_overrides")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Value::Object(ov_map) = ov {
+            let caps = ov_map
+                .entry("cap_add")
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Value::Array(caps) = caps {
+                if !caps.iter().any(|c| c.as_str() == Some("NET_ADMIN")) {
+                    caps.push(Value::String("NET_ADMIN".into()));
+                }
+            }
+        }
+    }
+}
+
 /// Add admin-assigned external volume mounts to a container's volumes dict.
 /// Mirrors `_apply_external_mounts`. (The volume-mount manager is ported with
 /// the admin endpoints; for now this is a no-op placeholder.)
@@ -2015,7 +2043,13 @@ pub async fn probe_selkies_capability(
     // Step 2: confirm by exec when the HTTP answer is ambiguous.
     let instance_id = session.get("instance_id").and_then(|v| v.as_str()).unwrap_or("");
     if let Some((code, out)) =
-        provider.container_exec(instance_id, &["selkies".to_string(), "--version".to_string()]).await
+        provider
+            .container_exec(
+                instance_id,
+                &["selkies".to_string(), "--version".to_string()],
+                None,
+            )
+            .await
     {
         let preview: String = out.chars().take(80).collect();
         info!(
@@ -2494,9 +2528,10 @@ pub async fn launch_common(
     // When the caller opted in ("Use my VPN"), read the user's stored profile
     // plus the on-disk private key, stage a per-session `0400` wg0.conf in the
     // secret store, and bind-mount it read-only at /etc/wireguard/wg0.conf. The
-    // image-side boot mod runs `wg-quick up wg0` from that file. The staged file
-    // holds the private key, so the key never appears in the launch form, the
-    // DB, or the API (security sign-off, ANT-850).
+    // image-side mod installs `wireguard-tools` (ANT-1598); the server then brings
+    // `wg0` up from that file once the container is ready (see `bring_up_tunnel`).
+    // The staged file holds the private key, so the key never appears in the
+    // launch form, the DB, or the API (security sign-off, ANT-850).
     if use_vpn {
         let profile = match crate::vpn::load_profile(state, username).await {
             Some(p) => p,
@@ -2550,9 +2585,55 @@ pub async fn launch_common(
             },
         );
         final_env.insert("VRECKAN_VPN".into(), "1".into());
+
+        // (ANT-1598) Sideload the LSIO mod that apt-installs `wireguard-tools`
+        // at boot. The mod is a static resource written once under the data
+        // root (idempotent) and bind-mounted read-only at /mods/{name}; the
+        // image's `run_mods_local` (gated by DOCKER_MODS + DOCKER_MODS_SIDELOAD)
+        // copies it to / and its `init-mods-package-install` hook runs
+        // `apt-get install` on the listed packages. That hook is gated ahead of
+        // `svc-nginx` in the image's s6 graph, so the `wg` tool is present by the
+        // time the container passes its readiness health check.
+        let settings_for_mod = settings.clone();
+        let mod_dir = tokio::task::spawn_blocking(move || {
+            crate::vpn::write_vpn_mod(&settings_for_mod)
+        })
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("VPN mod write task failed: {e}"),
+            )
+        })?
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to prepare the VPN mod: {e}"),
+            )
+        })?;
+        let mod_dir_path = mod_dir.to_string_lossy().to_string();
+        let mod_host = abspath(&translate_path_to_host(&prefix_map, &mod_dir_path));
+        volumes.insert(
+            mod_host,
+            VolumeSpec {
+                bind: format!("/mods/{}", crate::vpn::VPN_MOD_NAME),
+                mode: "ro".into(),
+            },
+        );
+        final_env
+            .insert("DOCKER_MODS".into(), crate::vpn::VPN_MOD_NAME.into());
+        final_env.insert("DOCKER_MODS_SIDELOAD".into(), "true".into());
+
+        // (ANT-1598) `wg-quick up wg0` creates the wireguard net device, which
+        // needs `NET_ADMIN`. The app user (PUID) lacks it, so the background
+        // bring-up runs via `docker exec -u root`. Merge the cap into the launch
+        // without clobbering caps an app template already declares.
+        ensure_net_admin(&mut app_config_dict);
+
         info!(
-            "[{session_id}] BYOVPN enabled for {username} (endpoint {}): staged wg0.conf, mounted ro at /etc/wireguard/wg0.conf",
-            profile.endpoint
+            "[{session_id}] BYOVPN enabled for {username} (endpoint {}): staged wg0.conf (ro /etc/wireguard/wg0.conf) + mod (ro /mods/{mod_name}, DOCKER_MODS sideload), NET_ADMIN added",
+            profile.endpoint,
+            mod_name = crate::vpn::VPN_MOD_NAME
         );
     }
 
@@ -2773,6 +2854,7 @@ pub async fn launch_common(
         let shared_files_path_bg = shared_files_path.clone();
         let ephemeral_base_bg = ephemeral_base.clone();
         let subfolder = wait_env.get("SUBFOLDER").cloned().unwrap_or_default();
+        let use_vpn_bg = use_vpn;
         tokio::spawn(async move {
             match provider
                 .wait_for_container_ready(
@@ -2858,6 +2940,38 @@ pub async fn launch_common(
                             )
                             .await;
                             return;
+                        }
+                    }
+                    // (ANT-1598) Establish the in-container WireGuard tunnel
+                    // before the session is ready. The container passed its
+                    // nginx readiness check, which (via the image's s6 graph)
+                    // happens only after the mod's apt-install of
+                    // `wireguard-tools` finished, so the tool is present. Bring
+                    // `wg0` up as root from the staged conf and verify a live
+                    // handshake. Fail-closed: on any failure stop the container
+                    // and record a failed session (the probe already ran above,
+                    // so hand over the detected capability).
+                    if use_vpn_bg {
+                        match crate::vpn::bring_up_tunnel(&provider, &instance_id, &session_id_bg)
+                            .await
+                        {
+                            Ok(()) => {}
+                            Err(e) => {
+                                provider.stop(&instance_id).await;
+                                mark_background_launch_failed(
+                                    &state_bg,
+                                    &session_id_bg,
+                                    format!(
+                                        "the session's VPN tunnel could not be established: {e} — relaunch the session or check the VPN config"
+                                    ),
+                                    &host_mount_path_bg,
+                                    shared_files_path_bg.as_deref(),
+                                    &ephemeral_base_bg,
+                                    Some(&s),
+                                )
+                                .await;
+                                return;
+                            }
                         }
                     }
                     s["ready"] = Value::Bool(true);
@@ -3936,6 +4050,13 @@ pub async fn recreate_session(
         .map(|s| s.to_string());
     let registry_map = registry.as_object().cloned().unwrap_or_default();
     let prefix_map = state.path_prefix_map.read().await.clone();
+    // (ANT-1598) the persisted session row carries the VPN opt-in flag; the
+    // recreated container is launched with the persisted mod/cap/mount, so the
+    // only thing to replay is the server-side tunnel bring-up in the background.
+    let use_vpn = session_data
+        .get("use_vpn")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     // ANT-654: the new containers launch in a not-ready state; the
     // readiness wait + capability probe run in a background task after the
     // recreate response goes out.
@@ -4154,6 +4275,7 @@ pub async fn recreate_session(
         let state_bg = state.clone();
         let session_id_bg = session_id.to_string();
         let primary_app_id_bg = primary_app_id.clone();
+        let use_vpn_bg = use_vpn;
         tokio::spawn(async move {
             let mut failed_detail = None;
             let mut primary_ip = None;
@@ -4208,9 +4330,39 @@ pub async fn recreate_session(
                 if let (Some(w), Some(app)) = (primary_wait, &app_for_probe) {
                     apply_selkies_probe(&state_bg, Some(&w.provider), &mut s, &session_id_bg, app, is_room).await;
                 }
-                s["ready"] = Value::Bool(true);
-                s["launch_failed"] = Value::Bool(false);
-                s["launch_error"] = Value::Null;
+                // (ANT-1598) Establish the in-container WireGuard tunnel for a
+                // VPN session. The recreated container was launched with the
+                // persisted mod bind-mount, DOCKER_MODS env, and NET_ADMIN cap,
+                // so only the server-side `wg-quick up wg0` + handshake check is
+                // missing. Fail-closed: on failure mark the session failed.
+                let vpn_failed: Option<String> = if use_vpn_bg {
+                    if let Some(w) = primary_wait {
+                        match crate::vpn::bring_up_tunnel(&w.provider, &w.instance_id, &session_id_bg)
+                            .await
+                        {
+                            Ok(()) => None,
+                            Err(e) => {
+                                w.provider.stop(&w.instance_id).await;
+                                Some(format!(
+                                    "the session's VPN tunnel could not be established: {e} — relaunch the session or check the VPN config"
+                                ))
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(detail) = vpn_failed {
+                    s["ready"] = Value::Bool(false);
+                    s["launch_failed"] = Value::Bool(true);
+                    s["launch_error"] = Value::String(detail);
+                } else {
+                    s["ready"] = Value::Bool(true);
+                    s["launch_failed"] = Value::Bool(false);
+                    s["launch_error"] = Value::Null;
+                }
             }
             let mut sessions = state_bg.sessions.write().await;
             if sessions.contains_key(&session_id_bg) {
@@ -4960,6 +5112,50 @@ mod tests {
         assert_eq!(parse_selkies_version(""), None);
         assert_eq!(parse_selkies_version("/usr/bin/selkies: not found"), None);
         assert_eq!(parse_selkies_version("No such file or directory"), None);
+    }
+
+    #[test]
+    fn ensure_net_admin_creates_missing_override_tree() {
+        // No provider_config / docker_overrides / cap_add yet — the helper must
+        // create the whole path and add the cap.
+        let mut dict = serde_json::json!({ "name": "test" });
+        ensure_net_admin(&mut dict);
+        assert_eq!(
+            dict["provider_config"]["docker_overrides"]["cap_add"],
+            serde_json::json!(["NET_ADMIN"])
+        );
+    }
+
+    #[test]
+    fn ensure_net_admin_merges_with_existing_caps() {
+        // An app template already declares a cap — `NET_ADMIN` is appended, not
+        // clobbered.
+        let mut dict = serde_json::json!({
+            "provider_config": {
+                "docker_overrides": { "cap_add": ["SYS_ADMIN"] }
+            }
+        });
+        ensure_net_admin(&mut dict);
+        assert_eq!(
+            dict["provider_config"]["docker_overrides"]["cap_add"],
+            serde_json::json!(["SYS_ADMIN", "NET_ADMIN"])
+        );
+    }
+
+    #[test]
+    fn ensure_net_admin_is_idempotent() {
+        // A second call must not duplicate the cap.
+        let mut dict = serde_json::json!({
+            "provider_config": {
+                "docker_overrides": { "cap_add": ["NET_ADMIN"] }
+            }
+        });
+        ensure_net_admin(&mut dict);
+        ensure_net_admin(&mut dict);
+        assert_eq!(
+            dict["provider_config"]["docker_overrides"]["cap_add"],
+            serde_json::json!(["NET_ADMIN"])
+        );
     }
 
     #[test]

@@ -9,15 +9,19 @@
 //! [`Settings::byovpn_secrets_dir`] (the on-disk secret store, the same
 //! mechanism the E2EE server key uses).
 //!
-//! At launch, when a session opts in (`use_vpn`), [`apply_vpn_to_launch`]
-//! reads the key, stages a per-session `wg0.conf` (`0400`) in the secret store,
-//! and the caller bind-mounts it read-only into the container. The image-side
-//! boot mod (`wg-quick up wg0`) brings the tunnel up. This satisfies the
+//! At launch, when a session opts in (`use_vpn`), the launch flow reads the
+//! key, stages a per-session `wg0.conf` (`0400`) in the secret store, and
+//! bind-mounts it read-only into the container. It also sideloads the LSIO
+//! docker-mod ([`VPN_MOD_NAME`]) that apt-installs `wireguard-tools` at boot
+//! and grants the container `NET_ADMIN`; once the container is ready, the
+//! server brings the tunnel up itself via `docker exec -u root wg-quick up
+//! wg0` and verifies the handshake ([`bring_up_tunnel`]). This satisfies the
 //! security sign-off conditions: the key is never a plaintext launch-form field
 //! nor persisted in the DB/API, and it is delivered as a root-only file mount.
 
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -31,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
+use crate::docker_provider::DockerProvider;
 use vreckan_acme::e2ee;
 use vreckan_auth::auth;
 use vreckan_core::entities;
@@ -64,6 +69,22 @@ pub struct ParsedConf {
 /// A WireGuard profile has at least one peer; `AllowedIPs` defaults to
 /// "everything" when a `.conf` omits it (the common split-tunnel-free case).
 const DEFAULT_ALLOWED_IPS: &str = "0.0.0.0/0, ::/0";
+
+/// The LSIO docker-mod sideload name for the in-container WireGuard tool
+/// install (ANT-1598). When a session opts in, this mod is bind-mounted at
+/// `/mods/{name}` and advertised via `DOCKER_MODS`/`DOCKER_MODS_SIDELOAD`; the
+/// image's `run_mods_local` copies it to `/` and its `init-mods-package-install`
+/// hook apt-installs the listed packages at boot. That hook is gated ahead of
+/// `svc-nginx` in the image's s6 dependency graph, so the `wg` binary is
+/// present by the time the container passes its readiness health check.
+pub const VPN_MOD_NAME: &str = "vreckan-wg";
+
+/// The single file the mod ships. LSIO's `init-mods-package-install` reads
+/// `mod-repo-packages-to-install.list` from the copied-to-`/` mod dir and runs
+/// `apt-get install` on the listed packages. We only need `wireguard-tools`
+/// (the `wg`/`wg-quick` userland; the kernel module is built-in, no `tun`
+/// device is needed).
+pub const VPN_MOD_PACKAGE_LIST: &str = "wireguard-tools\n";
 
 /// Sanitize a username for use as a filename *base* component (mirrors the
 /// catalog's `_sanitize_for_filename`). This is lossy — it lowercases, folds
@@ -392,6 +413,146 @@ pub fn cleanup_session_conf(settings: &Settings, session_id: &str) {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// In-container tool install + tunnel bring-up (ANT-1598)
+// ---------------------------------------------------------------------------
+
+/// The on-disk location of the in-container WireGuard mod, under the data root
+/// so it survives restarts and translates to a daemon-visible host path for the
+/// read-only bind mount. This is a *static* resource (the same content for every
+/// session) — see [`write_vpn_mod`].
+pub fn vpn_mod_dir(settings: &Settings) -> std::path::PathBuf {
+    std::path::Path::new(&settings.data_root)
+        .join(format!("byovpn_mod/{VPN_MOD_NAME}"))
+}
+
+/// Ensure the in-container WireGuard mod exists on disk and return its
+/// directory. The mod is a static resource shared by every session, so this is
+/// idempotent: it creates the dir and writes `mod-repo-packages-to-install.list`
+/// only when absent or when the content differs (keeping an upgraded binary's
+/// package list in sync).
+pub fn write_vpn_mod(settings: &Settings) -> std::io::Result<std::path::PathBuf> {
+    let dir = vpn_mod_dir(settings);
+    std::fs::create_dir_all(&dir)?;
+    let list_path = dir.join("mod-repo-packages-to-install.list");
+    let existing = std::fs::read_to_string(&list_path).ok();
+    if existing.as_deref() != Some(VPN_MOD_PACKAGE_LIST) {
+        std::fs::write(&list_path, VPN_MOD_PACKAGE_LIST)?;
+    }
+    Ok(dir)
+}
+
+/// Poll `docker exec -u root wg --version` until the tool the mod installed is
+/// present, bounded by `budget`. Returns the reported version on success or a
+/// reason string on timeout. The container has already passed its nginx
+/// readiness check (which the image's s6 graph gates behind the mod's
+/// apt-install), so this normally returns on the first probe; the bounded poll
+/// is a defensive margin for slow/odd images.
+async fn wait_for_wg_tool(
+    provider: &DockerProvider,
+    container_id: &str,
+    budget: Duration,
+) -> Result<String, String> {
+    let start = std::time::Instant::now();
+    let mut last: String;
+    loop {
+        last = match provider
+            .container_exec(container_id, &["wg".into(), "--version".into()], Some("root"))
+            .await
+        {
+            Some((0, out)) => return Ok(out.trim().to_string()),
+            Some((code, out)) => format!("wg --version exited {code}: {}", out.trim()),
+            None => "wg --version produced no exec result".to_string(),
+        };
+        if start.elapsed() >= budget {
+            return Err(last);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Bring the `wg0` tunnel up from the staged `/etc/wireguard/wg0.conf` and wait
+/// for a completed WireGuard handshake, bounded by `budget`.
+///
+/// `wg-quick up wg0` creates the net device, applies the conf, adds the
+/// addresses/routes/`nftables` rules, and (for a client with a known `Endpoint`)
+/// initiates the handshake. All of that needs `NET_ADMIN` + root, so it runs via
+/// `docker exec -u root`. `wg-quick` is not idempotent (a second `up` on an
+/// already-up device exits non-zero), so an existing `wg0` with a peer is left
+/// alone and we go straight to the handshake poll.
+async fn wait_for_handshake(
+    provider: &DockerProvider,
+    container_id: &str,
+    budget: Duration,
+) -> Result<String, String> {
+    let already_up = provider
+        .container_exec(container_id, &["wg".into(), "show".into(), "wg0".into()], Some("root"))
+        .await
+        .map(|(code, out)| code == 0 && out.contains("peer:"))
+        .unwrap_or(false);
+    if !already_up {
+        match provider
+            .container_exec(
+                container_id,
+                &["wg-quick".into(), "up".into(), "wg0".into()],
+                Some("root"),
+            )
+            .await
+        {
+            Some((0, _)) => {}
+            Some((code, out)) => {
+                return Err(format!("wg-quick up wg0 failed (exit {code}): {}", out.trim()))
+            }
+            None => return Err("wg-quick up wg0 produced no exec result".into()),
+        }
+    }
+
+    let start = std::time::Instant::now();
+    let mut last_out: String;
+    loop {
+        last_out = match provider
+            .container_exec(
+                container_id,
+                &["wg".into(), "show".into(), "wg0".into()],
+                Some("root"),
+            )
+            .await
+        {
+            Some((0, out)) if out.contains("latest handshake") => return Ok(out),
+            Some((0, out)) => out,
+            Some((code, out)) => format!("wg show wg0 exited {code}: {out}"),
+            None => "wg show wg0 produced no exec result".to_string(),
+        };
+        if start.elapsed() >= budget {
+            return Err(format!(
+                "the WireGuard handshake did not complete within {}: {last_out}",
+                budget.as_secs()
+            ));
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// Establish the in-container WireGuard tunnel for a ready container and
+/// verify the handshake (ANT-1598). This is the server-side counterpart to the
+/// mod install: once the container is ready we (1) confirm the `wg` tool the mod
+/// apt-installed is present, (2) bring `wg0` up as root from the staged conf,
+/// and (3) confirm a live handshake. Fail-closed: any step that does not succeed
+/// within its budget yields an `Err` the caller turns into a failed session.
+pub async fn bring_up_tunnel(
+    provider: &DockerProvider,
+    container_id: &str,
+    session_id: &str,
+) -> Result<(), String> {
+    let version = wait_for_wg_tool(provider, container_id, Duration::from_secs(30)).await?;
+    info!(
+        "[{session_id}] BYOVPN: wg tool present in container ({version}); bringing up wg0"
+    );
+    wait_for_handshake(provider, container_id, Duration::from_secs(30)).await?;
+    info!("[{session_id}] BYOVPN: wg0 handshake complete");
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -952,6 +1113,54 @@ Endpoint = vpn.example.com:51820
         write_psk(&settings, "alice", "psk-of-alice-lower").unwrap();
         assert_eq!(read_psk(&settings, "ALICE").as_deref(), Some("psk-of-alice-upper"));
         assert_eq!(read_psk(&settings, "alice").as_deref(), Some("psk-of-alice-lower"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn settings_with_data_root(dir: &std::path::Path) -> Settings {
+        let mut s = Settings::from_env();
+        s.data_root = dir.to_string_lossy().to_string();
+        s
+    }
+
+    #[test]
+    fn vpn_mod_consts_target_the_lsio_sideload() {
+        assert_eq!(VPN_MOD_NAME, "vreckan-wg");
+        assert_eq!(VPN_MOD_PACKAGE_LIST, "wireguard-tools\n");
+    }
+
+    #[test]
+    fn vpn_mod_dir_lives_under_data_root() {
+        let dir = temp_secrets_dir("modpath");
+        let settings = settings_with_data_root(&dir);
+        assert_eq!(vpn_mod_dir(&settings), dir.join("byovpn_mod").join("vreckan-wg"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_vpn_mod_creates_list_and_is_idempotent() {
+        let dir = temp_secrets_dir("modwrite");
+        let settings = settings_with_data_root(&dir);
+        // First write creates the dir + the package list.
+        let mod_dir = write_vpn_mod(&settings).unwrap();
+        let list = mod_dir.join("mod-repo-packages-to-install.list");
+        assert_eq!(std::fs::read_to_string(&list).unwrap(), VPN_MOD_PACKAGE_LIST);
+        // Second call is a no-op: same dir, content unchanged, no error.
+        assert_eq!(write_vpn_mod(&settings).unwrap(), mod_dir);
+        assert_eq!(std::fs::read_to_string(&list).unwrap(), VPN_MOD_PACKAGE_LIST);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_vpn_mod_rewrites_when_content_changes() {
+        let dir = temp_secrets_dir("modrewrite");
+        let settings = settings_with_data_root(&dir);
+        let mod_dir = write_vpn_mod(&settings).unwrap();
+        let list = mod_dir.join("mod-repo-packages-to-install.list");
+        // Simulate a stale/different list already on disk (e.g. an upgraded
+        // binary ships a new list) — the write must overwrite it.
+        std::fs::write(&list, "old-package\n").unwrap();
+        write_vpn_mod(&settings).unwrap();
+        assert_eq!(std::fs::read_to_string(&list).unwrap(), VPN_MOD_PACKAGE_LIST);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
