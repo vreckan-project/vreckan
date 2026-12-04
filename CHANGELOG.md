@@ -32,15 +32,29 @@ record of what shipped in each release — see
   now sits on v0.13.4's tip). The no-baked-`CARGO_BUILD_JOBS` caveat
   keeps standing (ANT-1040) — ad-hoc `docker run` dev sessions should
   keep passing `-e CARGO_BUILD_JOBS=4`.
+- **What v0.13.4 (cut the same day, the per-push auto-bump for PR
+  #335) changed for operators:** the config backup's enumerated path
+  list now includes the BYOVPN secrets directory, so the per-user
+  WireGuard keys survive a restore alongside the `vpn_configs` rows in
+  the DB dump; and per-user key/PSK file names are now
+  `<sanitized-username>-<hash>` (the first 8 hex of SHA-256 of the raw
+  username), so near-colliding usernames (`Foo_B`/`Foo-B`,
+  `ALICE`/`alice`) can no longer share one file — legacy
+  `<base>`-named files migrate to the hashed name on first access.
+  Riding the same tag (non-app changes): the site image's nginx runtime
+  stage bumps `libcrypto3`/`libssl3` to `3.5.10-r0` (PR #334 /
+  ANT-1556 — the two HIGH OpenSSL QUIC-path CVEs the nightly site-image
+  scan flagged, CVE-2026-107494/124709; website image only), the
+  workspace GC now keeps worktrees at/under a running container's bind
+  mount (PR #336 / ANT-1557), and the Gitea tag mirror push is decoupled
+  so the `release-rust` dispatch can no longer be skipped by the
+  mirror-tag ref-lock race (PR #337 / ANT-1558).
 - **No app-source changes since v0.13.4** — `git log v0.13.4..HEAD` is
-  empty (v0.13.4, released 2026-12-03, is the per-push auto-bump
-  covering PR #335 / ANT-1551, PR #336 / ANT-1557, and PR #337 /
-  ANT-1558, plus the site runtime-stage fix PR #334 / ANT-1556). The
-  version number is assigned by the per-push
-  source gate on merge (ANT-1050): `.base-image-digest` and `Dockerfile`
-  are source paths, so this merge auto-assigns the next patch number
-  and the `bump-and-tag` path auto-cuts the tag + release — no
-  `VERSION` / `Cargo.toml` / `Cargo.lock` change in this PR.
+  empty. The version number is assigned by the per-push source gate on
+  merge (ANT-1050): `.base-image-digest` and `Dockerfile` are source
+  paths, so this merge auto-assigns the next patch number and the
+  `bump-and-tag` path auto-cuts the tag + release — no `VERSION` /
+  `Cargo.toml` / `Cargo.lock` change in this PR.
 
 ## 2026-12-02 — base-image bump + BYOVPN peer PreSharedKey no longer dropped
 
@@ -51,7 +65,9 @@ record of what shipped in each release — see
   **lockfile-driven** — `vreckan.dep-digest` `eff18e4d…` →
   `9f5c0176…` — bringing the base's warm crates.io cache in line with the
   one dependency move that reached `main` after the 2026-12-01 bake:
-  `bollard 0.21.1 → 0.22.0` (PR #326 / ANT-1523, shipped in v0.13.1),
+  `bollard 0.21.1 → 0.22.0` (PR #326 / ANT-1523, shipped in v0.13.2 —
+  the v0.13.1 tag was cut 12-01 9:28 AM MST, before the bollard merge
+  landed 12:35 PM MST),
   which pulled `bollard-stubs 1.53.1-rc.29.3.1 →
   1.57.0-rc.29.10.0` and `base64 0.22.1 → 0.23.1` and dropped the
   Windows-only `winapi*` transitives. No other external crate changed in
@@ -109,12 +125,18 @@ record of what shipped in each release — see
   sccache BuildKit cache mount. The no-baked-`CARGO_BUILD_JOBS` caveat
   keeps standing (ANT-1040) — ad-hoc `docker run` dev sessions should
   keep passing `-e CARGO_BUILD_JOBS=4`.
-- **No app-source changes since v0.13.0** — `git log v0.13.0..HEAD` is
-  empty (v0.13.0, the BYOVPN feature release, was cut 2026-11-30
-  5:06 PM MST), so this release is the base re-point above and nothing
-  else. The version number is assigned by the per-push source gate on
-  merge (ANT-1050): `.base-image-digest` and `Dockerfile` are source
-  paths, so this merge auto-assigns the next patch number and the
+- **No app-source changes since v0.13.0** (v0.13.0, the BYOVPN feature
+  release, was cut 2026-11-30 5:06 PM MST), so the app image in this
+  release is the base re-point above. One non-source change landed in
+  the same release window and rides the v0.13.1 tag: the site image's
+  nginx runtime stage bumps `libxml2` to `2.13.9-r5` (ANT-1526, PR
+  #327), fixing the six HIGH libxml2 CVEs the nightly site-image scan
+  flagged (CVE-2026-86138/86139/86140/86142/86143/11979) and clearing
+  the already-allowlisted CVE-2026-86144 — website image only, the app
+  image is untouched. The version number is assigned by the per-push
+  source gate on merge (ANT-1050): `.base-image-digest` and the
+  `Dockerfile` are source paths, so this merge auto-assigns the next
+  patch number and the
   `bump-and-tag` path auto-cuts the tag + release — no `VERSION` /
   `Cargo.toml` / `Cargo.lock` change in this PR.
 
@@ -154,7 +176,18 @@ record of what shipped in each release — see
   tunnels will run on images that include the tooling; the
   `DOCKER_MODS`-based install for the stock image set is the tracked
   follow-up. The `.conf` parser also still drops `PreSharedKey` lines
-  (tracked parser gap — PSK-only tunnels won't parse yet).
+  (the parser gap was closed in v0.13.3 — see the 2026-12-02 entry).
+- **Two cuts in this window — v0.12.26, then v0.13.0:** the per-push
+  source gate auto-cut **v0.12.26** (2026-11-30 4:55 PM MST) as the
+  routine patch bump immediately after the BYOVPN squash merge, so the
+  v0.12.26 image already contains the complete BYOVPN code. The board
+  then directed the feature cut on ANT-850 ("Let's bump to 0.13.0 with
+  this one", 2026-11-30 11:33 PM MST), and PR #324 cut **v0.13.0**
+  15 minutes later carrying this entry. The two images are
+  app-source-identical — they differ only in the version stamp. (The
+  auto-composed GitHub release notes on the v0.12.26 tag picked up the
+  previous 2026-11-25 entry because this one landed with the v0.13.0
+  cut; this entry is the record for both cuts.)
 - **curve25519-dalek 5.0.0 → 5.1.0** (RUSTSEC-2026-0620 — scalar
   multiplication arithmetic bug in the AVX-512 backend; ANT-1505,
   PR #321). Lockfile-only change; the advisory affects the AVX-512
