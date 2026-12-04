@@ -126,7 +126,7 @@ record of what shipped in each release — see
   keeps standing (ANT-1040) — ad-hoc `docker run` dev sessions should
   keep passing `-e CARGO_BUILD_JOBS=4`.
 - **No app-source changes since v0.13.0** (v0.13.0, the BYOVPN feature
-  release, was cut 2026-11-30 5:06 PM MST), so the app image in this
+  release, was cut 2026-11-30 5:21 PM MST), so the app image in this
   release is the base re-point above. One non-source change landed in
   the same release window and rides the v0.13.1 tag: the site image's
   nginx runtime stage bumps `libxml2` to `2.13.9-r5` (ANT-1526, PR
@@ -177,13 +177,15 @@ record of what shipped in each release — see
   `DOCKER_MODS`-based install for the stock image set is the tracked
   follow-up. The `.conf` parser also still drops `PreSharedKey` lines
   (the parser gap was closed in v0.13.3 — see the 2026-12-02 entry).
-- **Two cuts in this window — v0.12.26, then v0.13.0:** the per-push
-  source gate auto-cut **v0.12.26** (2026-11-30 4:55 PM MST) as the
-  routine patch bump immediately after the BYOVPN squash merge, so the
-  v0.12.26 image already contains the complete BYOVPN code. The board
-  then directed the feature cut on ANT-850 ("Let's bump to 0.13.0 with
-  this one", 2026-11-30 11:33 PM MST), and PR #324 cut **v0.13.0**
-  15 minutes later carrying this entry. The two images are
+- **Two cuts in this window — v0.12.26, then v0.13.0:** the BYOVPN
+  squash merge landed 2026-11-30 4:24 PM MST, and the board then
+  directed the feature cut on ANT-850 ("Let's bump to 0.13.0 with this
+  one", 4:33 PM MST). The per-push source gate auto-cut **v0.12.26**
+  (4:55 PM MST) as the routine patch bump on that merge, so the
+  v0.12.26 image already contains the complete BYOVPN code. PR #324
+  bumped the version at 5:06 PM (commit f27523cfa) and the gate cut
+  **v0.13.0** 15 minutes after that bump — 5:21 PM MST (00:21:36Z),
+  26 minutes after v0.12.26 — carrying this entry. The two images are
   app-source-identical — they differ only in the version stamp. (The
   auto-composed GitHub release notes on the v0.12.26 tag picked up the
   previous 2026-11-25 entry because this one landed with the v0.13.0
