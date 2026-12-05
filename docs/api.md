@@ -10,11 +10,11 @@ audit** (2026-10-12), which verified every route against the Python original
 source of truth for Python↔Rust handler mapping; the [port status
 document](./port-status.md) tracks the residual gaps.
 
-Scale: **116 route registrations covering 110 unique paths** (131
+Scale: **117 route registrations covering 111 unique paths** (134
 method+path routes; several paths serve multiple methods) — all
 equivalent paths of the Python original, plus representation-level
-differences and additive endpoints (the Rust-only liveness probe and the
-share-session links routes).
+differences and additive endpoints (the Rust-only liveness probe, the
+share-session links routes, and the BYOVPN profile routes).
 
 ## How requests are protected
 
@@ -31,8 +31,8 @@ Three layers, the first two orthogonal:
       **plaintext** bodies. The web-login credential is the
       `vreckan_auth` cookie (opaque server-issued token, 8 h TTL by
       default).
-   - **E2EE routes** (catalog, launch, sessions, files, upload, homedirs,
-     pinned, and all of `/api/admin/*`) require the same token and
+    - **E2EE routes** (catalog, launch, sessions, files, upload, homedirs,
+      pinned, VPN, and all of `/api/admin/*`) require the same token and
      **AES-256-GCM-encrypted request/response bodies**. The client first runs
      the handshake (`/api/handshake/*`) to establish the per-session crypto
      key (RSA-PSS-signed nonce → RSA-OAEP key wrap → AES-GCM; the AAD binds
@@ -143,6 +143,82 @@ flow), 403 `The session owner has not granted you access.` when the grant is
 absent; success 200 `{ session_url, join_mode }`, where `join_mode` reports
 `secure` (selkies token table — multiple controllers) or `legacy`
 (single-controller WebSockets handoff) so the UI can state the tradeoff.
+
+### BYOVPN (bring-your-own WireGuard) — `vpn.rs` (E2EE)
+
+Additive Rust endpoint (no Python counterpart) — added in v0.13.0
+(ANT-850, PR #323). The caller stores one personal WireGuard tunnel — a
+`.conf` or the individual fields — and Vreckan renders and delivers it
+to the caller's own containers at launch. Every user manages exactly one
+tunnel: one `vpn_configs` row, one private-key file, and (v0.13.3,
+ANT-1538) at most one peer-PSK file, in the secret store under
+`VRECKAN_BYOVPN_SECRETS_DIR` (default `/data/secrets/byovpn`). All three
+routes are E2EE and scoped to the calling user.
+
+| Method | Path | Handler | Auth |
+|---|---|---|---|
+| GET | `/api/vpn` | `get_vpn` | E2EE |
+| PUT | `/api/vpn` | `put_vpn` | E2EE |
+| DELETE | `/api/vpn` | `delete_vpn` | E2EE |
+
+Wire shape. The secret material (the private key and any peer
+`PreSharedKey`) never appears in a response — only booleans:
+
+| Field | Type | Notes |
+|---|---|---|
+| `has_key` | bool | a private key is stored for the caller |
+| `has_psk` | bool | a peer pre-shared key is stored (v0.13.3); the value itself is never exposed |
+| `profile` | object \| absent | the non-secret half; the field is omitted when no profile is stored |
+
+`profile` (mirrors the `vpn_configs` row):
+
+| Field | Type | Notes |
+|---|---|---|
+| `label` | string | an explicit label, else the endpoint's host |
+| `endpoint` | string | the peer `host:port` |
+| `peer_public_key` | string | |
+| `allowed_ips` | string | comma-separated CIDRs; defaults to `0.0.0.0/0, ::/0` when the `.conf` omits it |
+| `address` | string | the tunnel address (e.g. `10.66.0.2/32`); may be empty |
+
+**`GET /api/vpn`** — the caller's status. 200: the `VpnStatus` object
+above. Auth failures answer plaintext as with every other route (401
+bypasses the E2EE wrapper).
+
+**`PUT /api/vpn`** — create / update / rotate the caller's tunnel.
+Request body, every field optional:
+
+| Field | Type | Notes |
+|---|---|---|
+| `config` | string | a raw WireGuard `.conf`, parsed first; the explicit fields below override the parsed values (a blank explicit value does **not** clear a parsed one) |
+| `label` | string | optional label; absent/blank derives the endpoint's host |
+| `endpoint` | string | `host:port`; overrides the parsed value |
+| `peer_public_key` | string | overrides the parsed value |
+| `allowed_ips` | string | overrides the parsed value; empty after merge defaults to `0.0.0.0/0, ::/0` |
+| `address` | string | overrides the parsed value |
+| `key` | string | the private key (create/rotation); blank keeps the stored key |
+| `psk` | string | the peer `PreSharedKey` (create/rotation, v0.13.3); blank keeps the stored PSK |
+
+Semantics: the private key comes from the `.conf` if present, else from
+an explicit `key`; if neither is present and none is stored yet, the
+request fails closed — 422 `A private key is required (upload a .conf
+or provide the key).` — and no profile is saved. The PSK follows the
+same pattern but is strictly fail-closed: a supplied PSK that cannot be
+stored answers 500 **and the profile is not saved** (a PSK-only tunnel
+would otherwise come up broken with no signal); a `.conf` that carries
+no PSK clears a previously stored one, while explicit-field edits
+without a PSK keep it. Success 200: `VpnStatus` with `has_key: true`,
+the stored `has_psk`, and the saved profile. Errors: 422 unparseable
+`.conf`, missing endpoint, missing peer public key, or missing key;
+500 secret-store or DB write failures.
+
+**`DELETE /api/vpn`** — revokes the caller's tunnel: the key file, the
+PSK file, and the profile row are all removed. Success 200:
+`VpnStatus` with `has_key: false`, `has_psk: false`, `profile` omitted.
+500 on profile-row removal failure.
+
+Operator notes (secret-store layout, container delivery at launch,
+fail-closed behavior, rotation/revocation, backup): see [ops.md
+§9](./ops.md) and [BYOVPN](./BYOVPN.md).
 
 ### Session reverse proxy (data plane) — `session_proxy.rs`
 

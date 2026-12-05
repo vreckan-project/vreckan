@@ -15,8 +15,8 @@ follow-up does not change the endpoint surface.
 
 | Area | Status |
 |---|---|
-| Endpoint surface | **Complete** — all unique paths of the original present (the audit-era tree had 106 unique paths; the current tree has **110 unique paths / 131 method+path routes** — see [api.md](./api.md) for the full table, re-verified against the code 2026-11-20); representation-level differences only; additive Rust endpoints: the liveness probe (`/api/health`, G10) and the session-share-link routes added after the audit (v0.8.0–v0.8.5) |
-| 14-table config schema + column migrations | ✅ matches (SeaORM schema-sync subsumes Python `init_db` + `migrate_db`; 13 tables at audit time — `session_shares` was added in v0.8.0, post-audit) |
+| Endpoint surface | **Complete** — all unique paths of the original present (the audit-era tree had 106 unique paths; the current tree has **111 unique paths / 134 method+path routes** — see [api.md](./api.md) for the full table, re-verified against the code 2026-12-04); representation-level differences only; additive Rust endpoints: the liveness probe (`/api/health`, G10), the session-share-link routes added after the audit (v0.8.0–v0.8.5), and the BYOVPN profile routes (`/api/vpn` GET/PUT/DELETE, v0.13.0) |
+| 15-table config schema + column migrations | ✅ matches (SeaORM schema-sync subsumes Python `init_db` + `migrate_db`; 13 tables at audit time — `session_shares` was added in v0.8.0, `vpn_configs` in v0.13.0 (BYOVPN), both post-audit) |
 | E2EE handshake (RSA-PSS / RSA-OAEP / AES-GCM, AAD=session) | ✅ matches |
 | Auth (cookie/Bearer tokens), OIDC provisioning + group re-stamp, RBAC | ✅ matches |
 | Launch orchestration (env layering, volumes, GPU/DRI3, network, container lifecycle) | ✅ matches |
@@ -114,7 +114,12 @@ which also renamed part of the test names. Test-level picture:
   IV → 400). The 2026-10-12 audit's "10 additions" counted only the
   then-current tree; note `test_admin_sso_in_catalog` in `test_rbac` is
   **not** Rust-only — it exists in the baseline too, and `test_rbac` maps
-  1:1 by name (41/41).
+  1:1 by name (41/41). (Snapshot date: the ANT-256 re-verification. The
+  v0.13.0 BYOVPN feature and its follow-ups (v0.13.3 PSK, v0.13.4
+  secret-file naming/backup) added further Rust-only tests — e.g. the
+  12-test suite in `crates/vreckan-catalog/src/vpn.rs` — so 32 understates
+  the current total; the per-module audit mapping above still holds for
+  the ported tests.)
 
 Port the concurrent-saves test together with the G2 fix; run `cargo test` as
 part of closing any gap that touches startup, sessions, or DB writes (the

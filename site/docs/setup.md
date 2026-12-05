@@ -19,7 +19,7 @@ description: Prerequisites, server installation, configuration, and getting your
   <h2>1. Get the image</h2>
   <p>Vreckan ships as a container image. Pull the latest release:</p>
   <pre><code>docker pull ghcr.io/vreckan-project/vreckan:latest</code></pre>
-  <p>Versioned tags (for example <code>:v0.12.25</code>) are published alongside <code>latest</code> for every release. The current release is <strong>v0.12.25</strong>, a base-image bump that refreshes the runtime's warm AWS SDK cache and picks up the <code>libzstd1</code> security fix (CVE-2026-124851) — operator-transparent, no configuration changes. It lands on top of the v0.12.x supply-chain hardening pass: v0.12.22 makes the web client's API error responses E2EE-aware (error envelopes are decrypted before display), v0.12.23 removes the former Paperclip platform tree from the repo and image (the Vreckan app and its bundled PostgreSQL are unchanged), and v0.12.24 bumps the AWS SDK lockfile and drops the RUSTSEC-2026-0441 <code>pin-utils</code> advisory crate. All of it is transparent to operators: the same binary name, the same API surface, and the same <code>VRECKAN_*</code> environment variables. See the <a href="https://github.com/vreckan-project/vreckan/blob/main/CHANGELOG.md">changelog</a> for what changed in each version.</p>
+  <p>Versioned tags (for example <code>:v0.13.5</code>) are published alongside <code>latest</code> for every release. The current release is <strong>v0.13.5</strong>, a base-image bump (the build base advanced to the 2026-12-03 bake) — operator-transparent, no configuration changes. Every release since v0.12.25 keeps the same binary name, the same <code>VRECKAN_*</code> environment variables, and a superset of the previous API surface. The one user-facing feature in that window is v0.13.0's <strong>BYOVPN</strong> (bring-your-own WireGuard VPN) — see the callout below and the <a href="{{ '/docs/ops/byovpn' | relative_url }}">ops guide §9</a>. See the <a href="https://github.com/vreckan-project/vreckan/blob/main/CHANGELOG.md">changelog</a> for what changed in each version.</p>
 
   <h2>2. Configure</h2>
   <p>Vreckan is configured entirely through <code>VRECKAN_*</code> environment variables. The repository ships a <code>.env.example</code> you can copy and edit:</p>
@@ -48,6 +48,10 @@ cp .env.example .env</code></pre>
 
   <div class="callout tip">
     <strong>Prefer to build from source?</strong> The bundled <code>docker-compose.yml</code> already carries a <code>build: .</code> fallback (the bundled <code>Dockerfile</code>) — <code>docker compose up --build</code> builds the Rust image from this repo when the image tag is not present, or build manually: <code>docker build -t vreckan .</code>
+  </div>
+
+  <div class="callout">
+    <strong>New in v0.13.0 — BYOVPN (bring-your-own VPN).</strong> Users can now store their own WireGuard tunnel in the <strong>VPN</strong> panel of the web client (paste or upload a <code>.conf</code>, or fill in the fields), and opt in per launch with the "Use my VPN" toggle. The server owns the key handling — the private key never reaches the database or the API — and mounts a rendered <code>wg0.conf</code> into each opted-in session; the <strong>app image owns the tunnel client</strong>, so the container's image must ship <code>wireguard-tools</code> (the stock <code>lscr.io/linuxserver/*</code> images don't yet; tunnels fail closed with a loud message rather than silently dropping to direct egress). Full operator details: <a href="{{ '/docs/ops/byovpn' | relative_url }}">ops guide §9</a>. Peer <code>PreSharedKey</code> support landed in v0.13.3.
   </div>
 
   <div class="callout">

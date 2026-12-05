@@ -77,8 +77,14 @@ The recommended deployment is the pre-built container image:
 git clone --depth 1 https://github.com/vreckan-project/vreckan.git
 cd vreckan
 cp .env.example .env   # edit to taste (OIDC, ACME, ...)
+docker pull ghcr.io/vreckan-project/vreckan:latest
 docker compose up -d
 ```
+
+(The `docker-compose.yml` also carries a `build:` fallback, so without the
+explicit pull a fresh clone would build the image from source; the pull
+keeps the quickstart on the pre-built image. Versioned tags such as
+`v0.13.5` are published alongside `latest` if you want to pin.)
 
 * This runs the server with TLS on port 443 by default, a persistent `vreckan-data`
 bind mount, Docker-socket access for the app containers, and DRI/GPU device
@@ -91,7 +97,7 @@ pass-through (see [docs/ops.md](./docs/ops.md)).
 
 ## Configuration
 
-The Vreckan server is configured entirely through `VRECKAN_*` environment variables (see `.env.example`). Settings edited on the admin UI (SSO, certificates) are stored in the database and override the environment. The table below lists all available settings.
+The Vreckan server is configured entirely through `VRECKAN_*` environment variables (see `.env.example`). Settings edited on the admin UI (SSO, certificates, CORS, and app auto-update) are stored in the database and override the environment. The table below lists all available settings.
 
 ### Core
 
@@ -164,6 +170,7 @@ All persistent data lives under the data root (`VRECKAN_DATA_ROOT`, default `/da
 | `VRECKAN_BACKUP_RETENTION` | Number of backup archives to keep; 0 keeps all. Archives are written `0600` (owner read/write); the in-archive database dump excludes live session tokens (`auth_tokens`) so a restore leaves in-flight logins untouched. | `7` |
 | `VRECKAN_PUID` | Default User ID to run containers as. The server's own process also runs as UID/GID 1000 (non-root since v0.6.1), so server-created and container-owned files under `/data` share ownership. | `1000` |
 | `VRECKAN_PGID` | Default Group ID to run containers as. | `1000` |
+| `VRECKAN_BYOVPN_SECRETS_DIR` | Owner-only directory (created `0700`) holding per-user BYOVPN WireGuard private keys (each written `0600` — the key never reaches the DB or the API) and the staged per-session `wg0.conf` files (written `0400`, mounted read-only into the container). Part of the enumerated config backup only while inside the data root. | `/data/secrets/byovpn` |
 
 ### Authentication & sessions
 

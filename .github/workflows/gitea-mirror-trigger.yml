@@ -895,6 +895,9 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.apptoken.outputs.token }}
           PR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITEA_URL: ${{ secrets.GITEA_URL }}
+          GITEA_REPO: ${{ secrets.GITEA_REPO }}
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
         run: |
           set -euo pipefail
           TAG="${{ steps.version.outputs.tag }}"
@@ -1147,12 +1150,43 @@ jobs:
             echo "ERROR: per-push bump failed (rc=${rc}) — re-run this job to continue; the staging branch ${BUMP_BRANCH:-?} and its PR (if any) are safe to reuse" >&2
             exit "$rc"
           fi
-          # Best-effort: drop the staging branch from GitHub (the merge may
-          # have removed it already). The mirror branch is swept by the
-          # daily cleanup routine.
+          # Drop the staging branch from GitHub (the merge may have removed
+          # it already) and from the Gitea mirror (ANT-1597). Before
+          # ANT-1597 the mirror branch leaked until the daily 14-day
+          # stale-branch sweep reclaimed it; it is deleted here now, and
+          # the sweep remains only the backstop.
           git -c http.https://github.com/.extraheader= push \
             "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
             --delete "refs/heads/${BUMP_BRANCH}" || true
+          # Gitea-side delete: the mirror branch is dead once the bump PR
+          # merges, so drop it through the Gitea API (same idempotent
+          # pattern as the PR-close delete above). A 404 means it was
+          # never mirrored or was already swept — a no-op, not a failure.
+          # If the secret holds a user password rather than a PAT, the
+          # `token` scheme 401s; retry with Basic auth (the PR-close
+          # delete does exactly this).
+          REPO="$(echo "$GITEA_REPO" | sed 's#^/###')"
+          CODE=$(curl -sS -o /tmp/gitea-bump-branch-del.json -w '%{http_code}' -X DELETE \
+            -H "Authorization: token ${GITEA_TOKEN}" \
+            "${GITEA_URL}/api/v1/repos/${REPO}/branches/${BUMP_BRANCH}")
+          if [ "$CODE" = "401" ]; then
+            CODE=$(curl -sS -o /tmp/gitea-bump-branch-del.json -w '%{http_code}' -X DELETE \
+              -u "x-access-token:${GITEA_TOKEN}" \
+              "${GITEA_URL}/api/v1/repos/${REPO}/branches/${BUMP_BRANCH}")
+          fi
+          case "$CODE" in
+            200 | 204)
+              echo "Deleted Gitea branch ${BUMP_BRANCH}"
+              ;;
+            404)
+              echo "Gitea branch ${BUMP_BRANCH} not present — nothing to delete"
+              ;;
+            *)
+              echo "Unexpected HTTP ${CODE} deleting ${BUMP_BRANCH}:" >&2
+              cat /tmp/gitea-bump-branch-del.json >&2 || true
+              exit 1
+              ;;
+          esac
       - name: Create tag + push to GitHub
         if: steps.exists.outputs.exists == 'false'
         env:
