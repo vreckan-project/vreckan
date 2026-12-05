@@ -56,12 +56,38 @@ FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f0
 # apt resolves the patch from trixie-security at build time, same
 # mechanism as the zlib1g line (ANT-1426 unblock: v0.12.25 gate, scan
 # runs 1686/1687).
+# The openssl packages join the explicit-upgrade line (ANT-1603). The
+# digest-pinned trixie-slim base above ships the openssl family
+# pre-fix (libssl3t64/openssl 3.5.9-1~deb13u1, openssl-provider-legacy
+# 3.5.7-1~deb13u3); Debian's fix — 3.5.10-1~deb13u1 for all three
+# (DSA-6682-1, published 2026-12-04, clearing CVE-2026-107494 +
+# CVE-2026-124709, the QUIC-frame-queue OOM and QUIC-stream-leak DoS
+# pair) — postdates the pin and only lands if this layer actually
+# re-runs against trixie-security. It never did: BuildKit caches this
+# RUN under its unchanged command string, and gitea-worker03's cache
+# held a pre-fix layer (~Nov), so every rebuild was `#12 CACHED` and
+# shipped the vulnerable packages — `VRECKAN: Scan (Rust)` red on
+# every build since 2026-12-04 (runs 2253/2256/2257/2260), blocking
+# all PR merges under strict main-protection. Changing the command
+# string forces the cache miss; the explicit upgrade is the second
+# resolution path, the libzstd1 line's precedent. Verified locally on
+# the pinned base: this layer resolves all three to 3.5.10-1~deb13u1
+# (trixie's apt-get upgrade treats package args as advisory, so it
+# also sweeps other pending point updates — libc6 et al.). Known
+# residual (out of scope, follow-up): any future Debian security
+# update re-stales the layer until the cache is busted again; a
+# periodic cache-bust or scheduled image rebuild would close that
+# class.
 RUN apt-get update -y && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       ca-certificates \
       libssl3t64 \
       zlib1g && \
-    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y libzstd1 && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
+      libzstd1 \
+      libssl3t64 \
+      openssl \
+      openssl-provider-legacy && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
