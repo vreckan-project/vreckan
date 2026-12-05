@@ -47,6 +47,7 @@ layout: default
       <a href="{{ '/docs/ops/host-privileges' | relative_url }}" class="{% if page.section == 'host-privileges' %}active{% endif %}">6. Host privileges &amp; devices</a>
       <a href="{{ '/docs/ops/data-layout' | relative_url }}" class="{% if page.section == 'data-layout' %}active{% endif %}">7. Data layout</a>
       <a href="{{ '/docs/ops/observability' | relative_url }}" class="{% if page.section == 'observability' %}active{% endif %}">8. Observability</a>
+      <a href="{{ '/docs/ops/byovpn' | relative_url }}" class="{% if page.section == 'byovpn' %}active{% endif %}">9. BYOVPN</a>
     {% endif %}
   </nav>
 
@@ -377,6 +378,8 @@ WantedBy=timers.target</code></pre>
 │   └── vreckan_public/        publicly shared files
 ├── ssl/                       TLS certs: self-signed (vreckan_dev.*); also the E2EE server key (server_key.pem, 0600)
 ├── acme/                      ACME cert mirror (best-effort; the config DB is the source of truth)
+├── secrets/
+│   └── byovpn/                BYOVPN (v0.13.0): per-user WireGuard private keys (0600) + staged per-session wg0.conf (0400); dir 0700
 ├── autostart_cache/           cached autostart scripts
 ├── app_stores_cache/          cached app-store YAML files
 └── backups/                   backup archives (0600)</code></pre>
@@ -391,6 +394,17 @@ WantedBy=timers.target</code></pre>
       <li>Logs: <code>tracing</code>-based, structured. <code>RUST_LOG</code>, when set, takes precedence; otherwise <code>VRECKAN_LOG_LEVEL</code> sets the filter (both unset → <code>info</code>); SQL query logging is available via the SeaORM <code>sqlx_logging_level</code> hook.</li>
       <li>First-run credentials, cert selection, and startup loads are all logged — <code>docker compose logs -f vreckan-http</code> is the primary diagnostic surface.</li>
     </ul>
+  </section>
+  {% endif %}
+
+  {% if page.section == 'byovpn' or page.section == nil %}
+  <section id="byovpn">
+    <h2>9. BYOVPN — bring-your-own VPN (v0.13.0)</h2>
+    <p>Users can supply their own WireGuard tunnel ("VPN" panel in the web client): they paste or upload a WireGuard <code>.conf</code> (or fill the fields in), and each session they launch can opt in via the "Use my VPN" toggle in the launch modal. The vreckan server owns the key handling; the <strong>app image owns the tunnel client</strong> (it must ship <code>wireguard-tools</code> and a boot mod that runs <code>wg-quick up wg0</code> from the mounted config).</p>
+    <p><strong>Where the secrets live.</strong> The non-secret half of the profile (label, endpoint, peer public key, allowed IPs, interface address) is a <code>vpn_configs</code> DB row — it survives DB backup/restore. The <strong>private key is never in the DB or the API</strong>: it is an owner-only <code>0600</code> file under <code>VRECKAN_BYOVPN_SECRETS_DIR</code> (default <code>/data/secrets/byovpn</code>, created <code>0700</code>), named <code>&lt;sanitized-username&gt;-&lt;hash&gt;</code> (a short hash of the raw username keeps near-colliding accounts from sharing a file) — the same on-disk secret-store mechanism the E2EE server key uses. A backup is an <em>enumerated</em> set of paths (not a whole-<code>/data</code> tar) and the BYOVPN key directory is one of them, so the keys survive a restore alongside the <code>vpn_configs</code> rows in the DB dump; if you override the setting to a path outside the data root, the backup skips it — back up that path as well (the key is <em>not</em> in the DB dump).</p>
+    <p><strong>Delivery at launch.</strong> For an opted-in session the server renders the <code>wg0.conf</code> (profile + key), stages a per-session copy <strong><code>0400</code></strong> in the secrets directory, bind-mounts it <strong>read-only</strong> at <code>/etc/wireguard/wg0.conf</code>, and sets <code>VRECKAN_VPN=1</code> in the container environment. The key is never passed via environment variable. The staged per-session file is removed on session stop (best effort).</p>
+    <p><strong>Failure mode: fail-closed with a loud message.</strong> If the user opts in without a stored profile the launch fails with 400 "No VPN is configured. Add one in the VPN panel first."; if the key file is missing, 400 "VPN key not found on the server." — the app does not silently fall back to direct egress.</p>
+    <p><strong>Rotation &amp; revocation.</strong> Re-saving a key from the VPN panel overwrites the stored key file; sessions already running keep the config staged at their launch and pick up the new key on their next launch/reconnect. Deleting the VPN from the panel removes both the profile row and the key file. The panel surfaces the visibility contract: anyone who can <code>exec</code> into an app launched through the VPN can read the key. The peer <code>PreSharedKey</code> (v0.13.3) follows the same store/rotation/revocation rules. The image-dependent tunnel bring-up limitation is tracked in the repo's <a href="https://github.com/vreckan-project/vreckan/blob/main/docs/BYOVPN.md">BYOVPN note</a>.</p>
   </section>
   {% endif %}
 
