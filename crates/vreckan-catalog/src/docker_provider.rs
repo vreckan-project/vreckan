@@ -827,7 +827,16 @@ impl DockerProvider {
     /// infrastructure itself fails (daemon error, no output stream), which
     /// callers treat as "inconclusive" rather than "command failed"
     /// (ANT-438 launch-time capability probe, step 2).
-    pub async fn container_exec(&self, container_id: &str, cmd: &[String]) -> Option<(i64, String)> {
+    /// `user` overrides the image's default exec user (e.g. `"root"`) when a
+    /// command needs privileges the default user lacks — the BYOVPN bring-up
+    /// runs `wg-quick up` as root because creating the wireguard net device
+    /// needs `NET_ADMIN` (ANT-1598). `None` keeps the image default.
+    pub async fn container_exec(
+        &self,
+        container_id: &str,
+        cmd: &[String],
+        user: Option<&str>,
+    ) -> Option<(i64, String)> {
         use bollard::container::LogOutput;
         use bollard::exec::{CreateExecOptions, StartExecOptions, StartExecResults};
 
@@ -837,6 +846,7 @@ impl DockerProvider {
                 container_id,
                 CreateExecOptions {
                     cmd: Some(cmd.to_vec()),
+                    user: user.map(str::to_string),
                     attach_stdout: Some(true),
                     attach_stderr: Some(true),
                     ..Default::default()

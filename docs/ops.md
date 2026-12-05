@@ -770,6 +770,7 @@ pre-creates and owns the directory, so no other change is needed.
 ├── acme/                      ACME cert mirror (best-effort; the config DB is the source of truth)
 ├── secrets/
 │   └── byovpn/                BYOVPN (ANT-850): per-user WireGuard private keys (0600) + staged per-session wg0.conf (0400); dir 0700
+├── byovpn_mod/                BYOVPN (ANT-1598): sideloaded `vreckan-wg` LSIO docker-mod → `vreckan-wg/mod-repo-packages-to-install.list` (apt-installs wireguard-tools at boot)
 ├── autostart_cache/           cached autostart scripts
 ├── app_stores_cache/          cached app-store YAML files
 └── backups/                   backup archives (0600)
@@ -790,9 +791,13 @@ pre-creates and owns the directory, so no other change is needed.
 Users can supply their own WireGuard tunnel ("VPN" panel in the web client):
 they paste or upload a WireGuard `.conf` (or fill the fields in), and each
 session they launch can opt in via the "Use my VPN" toggle in the launch
-modal. The vreckan server owns the key handling; the **app image owns the
-tunnel client** (it must ship `wireguard-tools` and a boot mod that runs
-`wg-quick up wg0` from the mounted config).
+modal. The vreckan server owns the key handling **and** the tunnel bring-up:
+it sideloads the LSIO `vreckan-wg` mod (which apt-installs `wireguard-tools` at
+boot), grants the container `NET_ADMIN`, and once the container is ready it
+brings `wg0` up itself via `docker exec -u root wg-quick up wg0` and verifies the
+handshake. The **image** only needs to provide the standard LSIO `/docker-mods`
+sideload + `init-mods-package-install` hook that stock `lscr.io/*` images do. See
+[BYOVPN.md](./BYOVPN.md) for the full bring-up sequence.
 
 **Where the secrets live.** The non-secret half of the profile (label,
 endpoint, peer public key, allowed IPs, interface address) is a `vpn_configs`
@@ -808,17 +813,29 @@ override the setting to a path outside the data root, the backup skips it —
 back up that path as well (the key is *not* in the DB dump).
 
 **Delivery at launch.** For an opted-in session the server renders the
-`wg0.conf` (profile + key), stages a per-session copy **`0400`** in the
-secrets directory, bind-mounts it **read-only** at
-`/etc/wireguard/wg0.conf`, and sets `VRECKAN_VPN=1` in the container
-environment. The key is never passed via environment variable. The staged
-per-session file is removed on session stop (best effort).
+`wg0.conf` (profile + key, and a `PreSharedKey` when the config carries one),
+stages a per-session copy **`0400`** in the secrets directory, bind-mounts it
+**read-only** at `/etc/wireguard/wg0.conf`, sideloads the `vreckan-wg` docker-mod
+(read-only at `/mods/vreckan-wg`, advertised via `DOCKER_MODS`/
+`DOCKER_MODS_SIDELOAD`) so `wireguard-tools` is apt-installed at boot, adds the
+`NET_ADMIN` capability to the container's `docker_overrides.cap_add` (merged, not
+clobbered), and sets `VRECKAN_VPN=1` in the container environment. The key is
+never passed via environment variable. The staged per-session file is removed on
+session stop and on a failed launch (best effort).
 
 **Failure mode: fail-closed with a loud message.** If the user opts in
 without a stored profile the launch fails with 400 "No VPN is configured.
 Add one in the VPN panel first."; if the key file is missing, 400 "VPN key
 not found on the server." — the app does not silently fall back to direct
-egress.
+egress. Once the container is up, the bring-up is *also* fail-closed: the
+server confirms the `wg` tool is present, runs `wg-quick up wg0` as root, and
+waits for a completed handshake; if any step times out (a bad key, an
+unreachable endpoint, or a non-LSIO image without the mod sideload) the session
+is marked `launch_failed` with the tool's own error output rather than marked
+`ready` — the user sees the tunnel problem, not a silent direct-egress tunnel.
+That hold applies at launch/recreate time only; it is **not a kill-switch** — if
+the tunnel is torn down mid-session the container can egress directly (see the
+"No kill-switch" note in [BYOVPN.md](./BYOVPN.md)).
 
 **Rotation & revocation.** Re-saving a key from the VPN panel overwrites the
 stored key file; sessions already running keep the config staged at their

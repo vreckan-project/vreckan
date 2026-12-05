@@ -1,58 +1,116 @@
-# BYOVPN — image-dependent data-plane limitation
+# BYOVPN — in-container WireGuard tunnel bring-up
 
-This document is the follow-up to the BYOVPN feature (ANT-850, PR #323) and
-the parent follow-up issue (ANT-1537). It records the one limitation that is
-**not** covered by the operator reference in [ops.md §9](./ops.md):
-the in-container tunnel bring-up is image-dependent and has not been validated
-live against an image that ships the required tooling.
+This document is the follow-up to the BYOVPN feature (ANT-850, PR #323) and the
+parent follow-up issue (ANT-1537). It records how an opted-in session actually
+establishes the tunnel inside the app container, and the one behavior that is
+image-dependent: the container's `wireguard-tools` install.
 
 ## What BYOVPN delivers to the container
 
 For a session launched with "Use my VPN" enabled, the server:
 
-1. Renders a self-contained `wg0.conf` (profile + private key, incl.
-   `PersistentKeepalive = 25`) — the same artifact the image boot mod consumes.
+1. Renders a self-contained `wg0.conf` (profile + private key, a `PreSharedKey`
+   when the user's config carries one, and `PersistentKeepalive = 25`) — the single
+   artifact the tunnel bring-up consumes.
 2. Stages a per-session copy **`0400`** in the secrets directory
    (`VRECKAN_BYOVPN_SECRETS_DIR`, default `/data/secrets/byovpn`, created `0700`),
    named `<session-id>.wg0.conf`.
 3. Bind-mounts that file **read-only** at `/etc/wireguard/wg0.conf`.
-4. Sets `VRECKAN_VPN=1` in the container environment (the key is never passed via
+4. Sideloads the LSIO docker-mod **`vreckan-wg`** (bind-mounted read-only at
+   `/mods/vreckan-wg`, advertised via `DOCKER_MODS`/`DOCKER_MODS_SIDELOAD`) whose
+   package list apt-installs `wireguard-tools` at boot. The mod is written
+   idempotently to `<data_root>/byovpn_mod/vreckan-wg/` on first opt-in.
+   `vreckan-wg` is **appended** to any `DOCKER_MODS` list the app image or
+   template already declares — the list is pipe-separated and the server merges
+   rather than clobbers. Note that `DOCKER_MODS_SIDELOAD=true` is **global** in
+   the image's mod dispatch: after a merge, the app's own remote mod(s) are
+   skipped by `run_mods_local` for that session. That is latent today (no
+   catalog app declares a `DOCKER_MODS` list); the server logs a warning when it
+   merges into a non-empty list.
+5. Grants the container the **`NET_ADMIN`** capability (merged into the app's
+   `docker_overrides.cap_add`, never clobbering caps an app already declares) so
+   `wg-quick up wg0` can create the net device.
+6. Sets `VRECKAN_VPN=1` in the container environment (the key is never passed via
    environment variable, never persisted in the DB or returned by the API).
 
 Launch fails closed with a 400 (loud, non-silent) if the user opts in without a
 stored profile ("No VPN is configured. Add one in the VPN panel first.") or if the
 stored key file is missing ("VPN key not found on the server.") — the app does
 not fall back to direct egress. The staged per-session file is removed on session
-stop (best effort).
+stop and on a failed launch (best effort).
 
-The boot-time tunnel bring-up (`wg-quick up wg0`) is owned by the **image**: the
-app image must ship `wireguard-tools` and a boot mod that runs `wg-quick up wg0`
-from the mounted config. The server does not run any of that itself.
+## How the tunnel is brought up
 
-## Image-dependency limitation (unvalidated)
+The bring-up is split between the **image** (tooling) and the **server**
+(bring-up + verification):
 
-The `wg-quick up wg0` path is **image-dependent and has not been validated live
-against an image that carries the boot mod**. The stock `lscr.io/*` app images do
-not ship `wireguard-tools` or the boot mod, so the in-container tunnel bring-up
-currently fails on those images (fail-closed 400 happens at launch time for
-config problems, but the in-container bring-up is never exercised on stock
-images). Do **not** treat BYOVPN as verified end-to-end until the target app
-image carries the boot mod and the tunnel has been brought up on it.
+- **Tooling (image):** the image's `run_mods_local` copies the sideloaded
+  `vreckan-wg` mod to `/`, and its `init-mods-package-install` s6 hook
+  apt-installs `wireguard-tools`. That hook is gated **ahead of** `svc-nginx` in
+  the image's s6 dependency graph, so the `wg`/`wg-quick` binaries are present by
+  the time the container passes its readiness health check.
+- **Bring-up + verification (server):** once the container is ready, the server
+  runs `bring_up_tunnel` (crates/vreckan-catalog/src/vpn.rs):
+  1. `docker exec -u root wg --version` — confirms the mod-installed tool is
+     present (bounded 30 s poll; normally returns on the first probe).
+  2. `docker exec -u root wg-quick up wg0` — creates the net device, applies the
+     staged conf, adds the addresses/routes, and (for a client with a known
+     `Endpoint`) initiates the handshake. An already-up `wg0`
+     (one with a peer) is left alone and the `up` is skipped — `wg-quick` is not
+     idempotent, so a second `up` on a live device exits non-zero.
+  3. `docker exec -u root wg show wg0` polled for `latest handshake` (bounded 30 s)
+     — confirms the tunnel is actually live.
 
-## Known gap: `.conf` parser drops PreSharedKey lines
+It is **fail-closed**: if any step does not succeed within its budget, the launch
+marks the session `launch_failed` with the tool's own error output (a bad key or
+an unreachable endpoint surfaces here rather than a silent direct-egress
+fallback). The session is never marked `ready` until the handshake has completed.
+The same hold applies on container recreate (the ANT-850 recreate path re-runs the
+bring-up and re-fails-closed).
 
-`parse_conf` (crates/vreckan-catalog/src/vpn.rs) recognizes `Address`,
-`PrivateKey`, `PublicKey`, `AllowedIPs`, and `Endpoint`, and uses the first
-`[Peer]` section. It does **not** recognize `PreSharedKey`: a `.conf` that
-carries one has that line silently dropped, and the rendered `wg0.conf` will
-not include it. This is a known limitation tracked as ANT-1538 (non-blocking) —
-not a fixed defect. Operators relying on PreSharedKey should not upload such
-configs until ANT-1538 is closed; the VPN panel and fields UI are unaffected
-(profile fields are stored as-is), but a parsed `.conf` with a PSK line will
-not produce a working PSK tunnel.
+The `wg`/`wg-quick` commands run as **root** (`docker exec -u root`) rather than the
+app's `PUID` user: creating a net device and writing to the WireGuard kernel
+interface need root, and `NET_ADMIN` covers the capability side.
+
+## No kill-switch
+
+`wg-quick` manages **addresses and routes only** — it adds no firewall or
+`nftables` rules, and the server adds none either. There is **no kill-switch**:
+the tunnel covers traffic by routing, not by policy. If `wg0` is torn down
+inside the container after bring-up (anything with exec/root access can run
+`wg-quick down wg0`), the container's regular default route takes over and
+traffic egresses **directly**, un-tunneled, with nothing blocking it. (A peer
+that stays configured but unreachable black-holes the traffic instead — it does
+not leak.) The server verifies the handshake once at bring-up; it does not
+monitor the tunnel for the lifetime of the session.
+
+The fail-closed guarantee therefore applies at **launch/recreate time** — the
+session is never marked `ready` without a verified handshake — not for the
+lifetime of the session. If you need traffic to stop when the tunnel stops,
+enforce it outside the container (host firewall rules, or an app image with a
+built-in kill-switch).
+
+## Image-dependency note (validated)
+
+The `wireguard-tools` install is **image-dependent**: it relies on the LSIO-style
+`/docker-mods` sideload + `init-mods-package-install` hook that stock `lscr.io/*`
+app images provide. This path was validated live against the real LSIO boot: a
+served container given the `vreckan-wg` mod sideload + `NET_ADMIN` installed
+`wireguard-tools` during `/init`, a `wg-quick up wg0` handshake completed over the
+docker bridge, and live traffic crossed the tunnel in both directions. Do **not**
+assume a non-LSIO app image can bring up the tunnel — on such an image the mod
+install is a no-op and the bring-up fails closed at the `wg --version` step.
+
+## PreSharedKey
+
+`parse_conf` now reads `PreSharedKey` from a `[Peer]` section, and `render_conf`
+emits it into the staged `wg0.conf`. A `.conf` carrying a PSK therefore produces a
+working PSK tunnel (the PSK is kept in the on-disk secret store, not the DB or
+API). This resolves the earlier parser gap.
 
 ## Cross-references
 
 - Operator reference (where keys live, launch delivery, rotation/revocation,
   visibility contract): [ops.md §9 — BYOVPN](./ops.md).
-- Tracking: parent follow-up ANT-1537 (non-blocking); PSK parser gap ANT-1538.
+- Tracking: parent follow-up ANT-1537 (non-blocking); in-container bring-up —
+  mod + `NET_ADMIN` + `wg-quick` + handshake verification — ANT-1598.
