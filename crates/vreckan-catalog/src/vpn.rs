@@ -21,6 +21,7 @@
 
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -428,20 +429,96 @@ pub fn vpn_mod_dir(settings: &Settings) -> std::path::PathBuf {
         .join(format!("byovpn_mod/{VPN_MOD_NAME}"))
 }
 
+/// Write `content` to `path` **atomically**: a uniquely-named temp file in the
+/// same directory, then `rename` over the target (ANT-1598 F3).
+///
+/// `mod-repo-packages-to-install.list` drives the image's
+/// `init-mods-package-install` hook at boot, so a torn write (two concurrent
+/// launches of the same session staging the mod at once, or a crash mid-write)
+/// would boot the container with a half-written package list. `rename` is
+/// atomic within a filesystem, so a reader sees either the old or the new file,
+/// never a partial one. The temp name carries a per-process counter, so
+/// concurrent writers in one process never collide; `create_new` makes a
+/// collision an error rather than a silent clobber.
+fn write_atomic(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{stem}.{seq}.tmp"));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let written = file
+        .write_all(content.as_bytes())
+        .and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Ensure the in-container WireGuard mod exists on disk and return its
 /// directory. The mod is a static resource shared by every session, so this is
 /// idempotent: it creates the dir and writes `mod-repo-packages-to-install.list`
 /// only when absent or when the content differs (keeping an upgraded binary's
-/// package list in sync).
+/// package list in sync). The write is atomic ([`write_atomic`]) so a concurrent
+/// launch can never leave a torn package list behind.
 pub fn write_vpn_mod(settings: &Settings) -> std::io::Result<std::path::PathBuf> {
     let dir = vpn_mod_dir(settings);
     std::fs::create_dir_all(&dir)?;
     let list_path = dir.join("mod-repo-packages-to-install.list");
     let existing = std::fs::read_to_string(&list_path).ok();
     if existing.as_deref() != Some(VPN_MOD_PACKAGE_LIST) {
-        std::fs::write(&list_path, VPN_MOD_PACKAGE_LIST)?;
+        write_atomic(&list_path, VPN_MOD_PACKAGE_LIST)?;
     }
     Ok(dir)
+}
+
+/// The slice of a container runtime the tunnel bring-up needs (ANT-1598).
+///
+/// [`DockerProvider`] implements it; the bring-up below is generic over it so
+/// the fail-closed invariant — a session is never `ready` without a verified
+/// handshake — is covered in CI by a scripted fake rather than only by the live
+/// two-container harness. `container_exec` mirrors
+/// [`DockerProvider::container_exec`]: `Some((exit_code, combined
+/// stdout+stderr))`, or `None` when the exec infrastructure itself failed
+/// (daemon error, no output stream), which callers read as "inconclusive".
+///
+/// The `async fn` in trait is deliberate — the lint's own note endorses
+/// suppressing it for traits used only in-crate: the only implementors are
+/// [`DockerProvider`] and the test fake, and the future's `Send`-ness is
+/// proven at the `tokio::spawn` sites by monomorphization (`P =
+/// DockerProvider`; bollard's futures are `Send`).
+#[allow(async_fn_in_trait)]
+pub trait ContainerExec {
+    async fn container_exec(
+        &self,
+        container_id: &str,
+        cmd: &[String],
+        user: Option<&str>,
+    ) -> Option<(i64, String)>;
+}
+
+impl ContainerExec for DockerProvider {
+    async fn container_exec(
+        &self,
+        container_id: &str,
+        cmd: &[String],
+        user: Option<&str>,
+    ) -> Option<(i64, String)> {
+        DockerProvider::container_exec(self, container_id, cmd, user).await
+    }
 }
 
 /// Poll `docker exec -u root wg --version` until the tool the mod installed is
@@ -450,8 +527,8 @@ pub fn write_vpn_mod(settings: &Settings) -> std::io::Result<std::path::PathBuf>
 /// readiness check (which the image's s6 graph gates behind the mod's
 /// apt-install), so this normally returns on the first probe; the bounded poll
 /// is a defensive margin for slow/odd images.
-async fn wait_for_wg_tool(
-    provider: &DockerProvider,
+async fn wait_for_wg_tool<P: ContainerExec>(
+    provider: &P,
     container_id: &str,
     budget: Duration,
 ) -> Result<String, String> {
@@ -476,14 +553,16 @@ async fn wait_for_wg_tool(
 /// Bring the `wg0` tunnel up from the staged `/etc/wireguard/wg0.conf` and wait
 /// for a completed WireGuard handshake, bounded by `budget`.
 ///
-/// `wg-quick up wg0` creates the net device, applies the conf, adds the
-/// addresses/routes/`nftables` rules, and (for a client with a known `Endpoint`)
-/// initiates the handshake. All of that needs `NET_ADMIN` + root, so it runs via
-/// `docker exec -u root`. `wg-quick` is not idempotent (a second `up` on an
-/// already-up device exits non-zero), so an existing `wg0` with a peer is left
-/// alone and we go straight to the handshake poll.
-async fn wait_for_handshake(
-    provider: &DockerProvider,
+/// `wg-quick up wg0` creates the net device, applies the conf, and (for a
+/// client with a known `Endpoint`) initiates the handshake. It manages
+/// **addresses and routes only** — it adds no firewall/`nftables` rules, so
+/// there is no kill-switch: see the "No kill-switch" note in `docs/BYOVPN.md`.
+/// All of that needs `NET_ADMIN` + root, so it runs via `docker exec -u root`.
+/// `wg-quick` is not idempotent (a second `up` on an already-up device exits
+/// non-zero), so an existing `wg0` with a peer is left alone and we go straight
+/// to the handshake poll.
+async fn wait_for_handshake<P: ContainerExec>(
+    provider: &P,
     container_id: &str,
     budget: Duration,
 ) -> Result<String, String> {
@@ -535,22 +614,49 @@ async fn wait_for_handshake(
     }
 }
 
+/// Per-step budgets for the server-side bring-up (ANT-1598). Each step is
+/// bounded so a hung container fails the launch instead of blocking the
+/// background readiness task forever.
+const TOOL_BUDGET: Duration = Duration::from_secs(30);
+const HANDSHAKE_BUDGET: Duration = Duration::from_secs(30);
+
 /// Establish the in-container WireGuard tunnel for a ready container and
 /// verify the handshake (ANT-1598). This is the server-side counterpart to the
 /// mod install: once the container is ready we (1) confirm the `wg` tool the mod
 /// apt-installed is present, (2) bring `wg0` up as root from the staged conf,
 /// and (3) confirm a live handshake. Fail-closed: any step that does not succeed
 /// within its budget yields an `Err` the caller turns into a failed session.
-pub async fn bring_up_tunnel(
-    provider: &DockerProvider,
+///
+/// Generic over [`ContainerExec`] so the invariant is testable without a Docker
+/// daemon (ANT-1598 F6); [`DockerProvider`] is the only production implementor.
+pub async fn bring_up_tunnel<P: ContainerExec>(
+    provider: &P,
     container_id: &str,
     session_id: &str,
 ) -> Result<(), String> {
-    let version = wait_for_wg_tool(provider, container_id, Duration::from_secs(30)).await?;
-    info!(
-        "[{session_id}] BYOVPN: wg tool present in container ({version}); bringing up wg0"
-    );
-    wait_for_handshake(provider, container_id, Duration::from_secs(30)).await?;
+    bring_up_tunnel_with_budgets(
+        provider,
+        container_id,
+        session_id,
+        TOOL_BUDGET,
+        HANDSHAKE_BUDGET,
+    )
+    .await
+}
+
+/// [`bring_up_tunnel`] with the per-step budgets injectable (ANT-1598 F6): the
+/// unit tests drive the same state machine with zero budgets so every
+/// fail-closed path is covered without wall-clock waits.
+async fn bring_up_tunnel_with_budgets<P: ContainerExec>(
+    provider: &P,
+    container_id: &str,
+    session_id: &str,
+    tool_budget: Duration,
+    handshake_budget: Duration,
+) -> Result<(), String> {
+    let version = wait_for_wg_tool(provider, container_id, tool_budget).await?;
+    info!("[{session_id}] BYOVPN: wg tool present in container ({version}); bringing up wg0");
+    wait_for_handshake(provider, container_id, handshake_budget).await?;
     info!("[{session_id}] BYOVPN: wg0 handshake complete");
     Ok(())
 }
@@ -1161,6 +1267,249 @@ Endpoint = vpn.example.com:51820
         std::fs::write(&list, "old-package\n").unwrap();
         write_vpn_mod(&settings).unwrap();
         assert_eq!(std::fs::read_to_string(&list).unwrap(), VPN_MOD_PACKAGE_LIST);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- tunnel bring-up state machine (ANT-1598 F6) ---
+    //
+    // The `wg show` fixtures below mirror what wireguard-tools actually prints
+    // (`src/show.c`, `pretty_print`): the `latest handshake`/`transfer` lines
+    // appear **only** after a completed handshake (the code gates them on
+    // `last_handshake_time.tv_sec`), and `PersistentKeepalive` renders as
+    // `every N seconds`. That is what makes the bring-up's
+    // `contains("latest handshake")` check sound: a configured-but-never-
+    // handshaken peer cannot match it, so the check cannot pass without a real
+    // handshake.
+
+    const WG_VERSION_OUT: &str = "wireguard-tools v1.0.20250521";
+    /// `wg show wg0` before the device exists (the `wg-quick up` has not run).
+    const WG_SHOW_NO_DEVICE: &str = "rtlink error: No such device";
+    /// A configured `wg0` whose peer has never completed a handshake: note the
+    /// absence of any `latest handshake`/`transfer` line.
+    const WG_SHOW_PEER_NO_HANDSHAKE: &str = "interface: wg0
+  public key: xIZ5d0E9/u0TUp3r16zxkb1sTR2KM/gxsWAeyLNJ9VU=
+  private key: (hidden)
+  listening port: 52011
+
+peer: cGDqGDQ+18byLmDWs+jr83Q7h3/gG2BSScMWUgwarVs=
+  endpoint: 198.51.100.7:51820
+  allowed ips: 0.0.0.0/0
+  persistent keepalive: every 25 seconds";
+    /// The same device after the handshake completed.
+    const WG_SHOW_HANDSHAKE: &str = "interface: wg0
+  public key: xIZ5d0E9/u0TUp3r16zxkb1sTR2KM/gxsWAeyLNJ9VU=
+  private key: (hidden)
+  listening port: 52011
+
+peer: cGDqGDQ+18byLmDWs+jr83Q7h3/gG2BSScMWUgwarVs=
+  endpoint: 198.51.100.7:51820
+  allowed ips: 0.0.0.0/0
+  latest handshake: 3 seconds ago
+  transfer: 12.34 KiB received, 5.67 KiB sent
+  persistent keepalive: every 25 seconds";
+
+    /// A scripted [`ContainerExec`]: pops one queued response per call (in
+    /// order) and records every command, so a test drives the bring-up state
+    /// machine deterministically without a Docker daemon and can assert which
+    /// commands ran.
+    struct FakeExec {
+        responses: std::sync::Mutex<std::collections::VecDeque<Option<(i64, String)>>>,
+        calls: std::sync::Mutex<Vec<(String, Option<String>)>>,
+    }
+
+    impl FakeExec {
+        fn new(script: Vec<Option<(i64, String)>>) -> Self {
+            FakeExec {
+                responses: std::sync::Mutex::new(script.into()),
+                calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+        fn commands(&self) -> Vec<String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(c, _)| c.clone())
+                .collect()
+        }
+    }
+
+    impl ContainerExec for FakeExec {
+        async fn container_exec(
+            &self,
+            _container_id: &str,
+            cmd: &[String],
+            user: Option<&str>,
+        ) -> Option<(i64, String)> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((cmd.join(" "), user.map(str::to_string)));
+            match self.responses.lock().unwrap().pop_front() {
+                Some(r) => r,
+                None => panic!(
+                    "FakeExec: no scripted response left for exec call: {}",
+                    cmd.join(" ")
+                ),
+            }
+        }
+    }
+
+    fn ok(out: &str) -> Option<(i64, String)> {
+        Some((0, out.to_string()))
+    }
+
+    #[tokio::test]
+    async fn bring_up_tunnel_happy_path_verifies_handshake() {
+        let fake = FakeExec::new(vec![
+            ok(WG_VERSION_OUT),                       // wg --version
+            Some((1, WG_SHOW_NO_DEVICE.to_string())), // wg show wg0 → no device yet
+            ok(""),                                   // wg-quick up wg0
+            ok(WG_SHOW_HANDSHAKE),                    // wg show wg0 → handshake
+        ]);
+        let r =
+            bring_up_tunnel_with_budgets(&fake, "cid-1", "sess-1", Duration::ZERO, Duration::ZERO)
+                .await;
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(
+            fake.commands(),
+            vec![
+                "wg --version".to_string(),
+                "wg show wg0".to_string(),
+                "wg-quick up wg0".to_string(),
+                "wg show wg0".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn bring_up_tunnel_fails_when_wg_tool_missing() {
+        // The non-LSIO-image shape: the mod install was a no-op, `wg` is absent.
+        let fake = FakeExec::new(vec![Some((127, "bash: wg: command not found".to_string()))]);
+        let r =
+            bring_up_tunnel_with_budgets(&fake, "cid-1", "sess-1", Duration::ZERO, Duration::ZERO)
+                .await;
+        let e = r.unwrap_err();
+        assert!(e.contains("wg --version exited 127"), "{e}");
+        assert!(e.contains("command not found"), "{e}");
+        // Only the tool probe ran: nothing was brought up.
+        assert_eq!(fake.commands(), vec!["wg --version".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn bring_up_tunnel_fails_when_exec_infra_fails() {
+        // `None` = the exec itself failed (daemon error, no output stream):
+        // inconclusive must fail closed, not pass.
+        let fake = FakeExec::new(vec![None]);
+        let r =
+            bring_up_tunnel_with_budgets(&fake, "cid-1", "sess-1", Duration::ZERO, Duration::ZERO)
+                .await;
+        assert!(r.unwrap_err().contains("produced no exec result"));
+    }
+
+    #[tokio::test]
+    async fn bring_up_tunnel_fails_when_wg_quick_up_fails() {
+        let fake = FakeExec::new(vec![
+            ok(WG_VERSION_OUT),
+            Some((1, WG_SHOW_NO_DEVICE.to_string())),
+            Some((1, "RTNETLINK answers: Operation not permitted".to_string())),
+        ]);
+        let r =
+            bring_up_tunnel_with_budgets(&fake, "cid-1", "sess-1", Duration::ZERO, Duration::ZERO)
+                .await;
+        let e = r.unwrap_err();
+        assert!(e.contains("wg-quick up wg0 failed (exit 1)"), "{e}");
+        assert!(e.contains("Operation not permitted"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn bring_up_tunnel_fails_closed_without_handshake() {
+        // The core invariant: the device is up and the peer configured, but the
+        // handshake never completes → Err. The caller turns that into a failed
+        // session; it is never `ready` without a verified tunnel.
+        let fake = FakeExec::new(vec![
+            ok(WG_VERSION_OUT),
+            Some((1, WG_SHOW_NO_DEVICE.to_string())),
+            ok(""),
+            ok(WG_SHOW_PEER_NO_HANDSHAKE), // poll: peer, no handshake — forever
+        ]);
+        let r =
+            bring_up_tunnel_with_budgets(&fake, "cid-1", "sess-1", Duration::ZERO, Duration::ZERO)
+                .await;
+        let e = r.unwrap_err();
+        assert!(e.contains("handshake did not complete"), "{e}");
+        // The timeout detail surfaces the last `wg show` output (the peer state).
+        assert!(e.contains("peer:"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn bring_up_tunnel_skips_wg_quick_when_already_up() {
+        // `wg-quick` is not idempotent: a device that already has the peer must
+        // not get a second `up`; the handshake poll runs straight away. (A peer
+        // without a handshake still counts as "already up".)
+        let fake = FakeExec::new(vec![
+            ok(WG_VERSION_OUT),
+            ok(WG_SHOW_PEER_NO_HANDSHAKE), // already_up probe: exit 0 + "peer:"
+            ok(WG_SHOW_HANDSHAKE),         // poll: handshake present
+        ]);
+        let r =
+            bring_up_tunnel_with_budgets(&fake, "cid-1", "sess-1", Duration::ZERO, Duration::ZERO)
+                .await;
+        assert!(r.is_ok(), "{r:?}");
+        assert!(
+            !fake.commands().iter().any(|c| c.contains("wg-quick")),
+            "{:?}",
+            fake.commands()
+        );
+    }
+
+    #[tokio::test]
+    async fn bring_up_tunnel_polls_until_handshake_appears() {
+        // The bounded poll: the first probe shows the peer without a handshake,
+        // the second shows it completed → Ok (one 1s poll interval elapses).
+        let fake = FakeExec::new(vec![
+            ok(WG_VERSION_OUT),
+            Some((1, WG_SHOW_NO_DEVICE.to_string())),
+            ok(""),
+            ok(WG_SHOW_PEER_NO_HANDSHAKE),
+            ok(WG_SHOW_HANDSHAKE),
+        ]);
+        let r = bring_up_tunnel_with_budgets(
+            &fake,
+            "cid-1",
+            "sess-1",
+            Duration::ZERO,
+            Duration::from_secs(10),
+        )
+        .await;
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(
+            fake.commands()
+                .iter()
+                .filter(|c| *c == "wg show wg0")
+                .count(),
+            3, // already_up probe + 2 polls
+            "{:?}",
+            fake.commands()
+        );
+    }
+
+    #[test]
+    fn cleanup_session_conf_removes_the_staged_file_and_tolerates_absence() {
+        // F4: a failed launch must not leave the staged 0400 private-key copy.
+        let dir = temp_secrets_dir("cleanup-conf");
+        let settings = settings_with_secrets_dir(&dir);
+        let conf_path = stage_session_conf(&settings, "sess-9", sample_conf()).unwrap();
+        assert!(conf_path.exists());
+        let mode = std::fs::metadata(&conf_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o400, "the staged conf must be owner-read-only");
+        cleanup_session_conf(&settings, "sess-9");
+        assert!(
+            !conf_path.exists(),
+            "the staged conf must be gone after cleanup"
+        );
+        // Absent file: no panic, nothing to do.
+        cleanup_session_conf(&settings, "sess-9");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

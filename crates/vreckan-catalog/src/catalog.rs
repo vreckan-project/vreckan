@@ -1369,6 +1369,36 @@ fn ensure_net_admin(app_config_dict: &mut Value) {
     }
 }
 
+/// Append a docker-mod to the LSIO `DOCKER_MODS` list without clobbering the
+/// mods an app image or template already declares (ANT-1598 F2). Mirrors the
+/// no-clobber rule [`ensure_net_admin`] applies to `cap_add`.
+///
+/// The list is **pipe**-separated, not colon-separated: the image's
+/// `/docker-mods` script splits it with `tr '|' '\n'` (verified against
+/// `lscr.io/linuxserver/firefox`, MOD_SCRIPT_VER 3.20250825). A colon appears
+/// *inside* a remote-mod entry (`linuxserver/mods:universal-code-server`), so
+/// splitting on `:` would shatter such an entry. An unparseable/odd value is
+/// preserved verbatim as one entry rather than mangled.
+///
+/// Idempotent: an existing occurrence of `name` is left alone, so replaying the
+/// launch (recreate) cannot duplicate it.
+fn append_docker_mod(env: &mut HashMap<String, String>, name: &str) -> bool {
+    let existing = env.get("DOCKER_MODS").cloned().unwrap_or_default();
+    let mut mods: Vec<String> = existing
+        .split('|')
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .collect();
+    if mods.iter().any(|m| m == name) {
+        return false;
+    }
+    let replaced_some = !mods.is_empty();
+    mods.push(name.to_string());
+    env.insert("DOCKER_MODS".into(), mods.join("|"));
+    replaced_some
+}
+
 /// Add admin-assigned external volume mounts to a container's volumes dict.
 /// Mirrors `_apply_external_mounts`. (The volume-mount manager is ported with
 /// the admin endpoints; for now this is a no-op placeholder.)
@@ -2620,9 +2650,22 @@ pub async fn launch_common(
                 mode: "ro".into(),
             },
         );
-        final_env
-            .insert("DOCKER_MODS".into(), crate::vpn::VPN_MOD_NAME.into());
+        // Merge rather than clobber (ANT-1598 F2): an app image or template
+        // that already declares a `DOCKER_MODS` list keeps it, with ours
+        // appended. `DOCKER_MODS_SIDELOAD=true` is what makes the image apply
+        // our local mod — note it is *global* in the image's dispatch, so a
+        // pre-existing remote mod sharing the list would be skipped by
+        // `run_mods_local`. That is latent (no catalog app declares one today);
+        // the warn keeps it loud and `docs/BYOVPN.md` records the constraint.
+        let mod_name = crate::vpn::VPN_MOD_NAME;
+        let merged_mods = append_docker_mod(&mut final_env, mod_name);
+        let mod_list = final_env.get("DOCKER_MODS").cloned().unwrap_or_default();
         final_env.insert("DOCKER_MODS_SIDELOAD".into(), "true".into());
+        if merged_mods {
+            warn!(
+                "[{session_id}] BYOVPN: the app already declares DOCKER_MODS ({mod_list}); {mod_name} was appended. LSIO applies DOCKER_MODS_SIDELOAD to every entry, so the app's own mod(s) are skipped by run_mods_local for this session."
+            );
+        }
 
         // (ANT-1598) `wg-quick up wg0` creates the wireguard net device, which
         // needs `NET_ADMIN`. The app user (PUID) lacks it, so the background
@@ -2632,8 +2675,7 @@ pub async fn launch_common(
 
         info!(
             "[{session_id}] BYOVPN enabled for {username} (endpoint {}): staged wg0.conf (ro /etc/wireguard/wg0.conf) + mod (ro /mods/{mod_name}, DOCKER_MODS sideload), NET_ADMIN added",
-            profile.endpoint,
-            mod_name = crate::vpn::VPN_MOD_NAME
+            profile.endpoint
         );
     }
 
@@ -3062,6 +3104,14 @@ async fn mark_background_launch_failed(
 ) {
     error!("[{session_id}] Background readiness wait failed: {detail}");
     cleanup_ephemeral(host_mount_path, ephemeral_base);
+    // (ANT-1598 F4) A failed launch must not leave the staged per-session
+    // `wg0.conf` (the 0400 private-key copy) on disk. Every launch re-stages
+    // it, so removing it here is safe; non-VPN sessions are a no-op (absent).
+    // Recreate failures deliberately keep it: recreate re-mounts the file from
+    // the persisted launch kwargs without re-staging, and removing it would
+    // break a retry recreate (Docker auto-creates a directory at a missing
+    // bind-mount source). It is removed on session stop and here.
+    crate::vpn::cleanup_session_conf(&state.settings, session_id);
     if let Some(sfp) = shared_files_path {
         if sfp.starts_with(ephemeral_base) && std::path::Path::new(sfp).exists() {
             let _ = std::fs::remove_dir_all(sfp);
@@ -4334,26 +4384,15 @@ pub async fn recreate_session(
                 // VPN session. The recreated container was launched with the
                 // persisted mod bind-mount, DOCKER_MODS env, and NET_ADMIN cap,
                 // so only the server-side `wg-quick up wg0` + handshake check is
-                // missing. Fail-closed: on failure mark the session failed.
-                let vpn_failed: Option<String> = if use_vpn_bg {
-                    if let Some(w) = primary_wait {
-                        match crate::vpn::bring_up_tunnel(&w.provider, &w.instance_id, &session_id_bg)
-                            .await
-                        {
-                            Ok(()) => None,
-                            Err(e) => {
-                                w.provider.stop(&w.instance_id).await;
-                                Some(format!(
-                                    "the session's VPN tunnel could not be established: {e} — relaunch the session or check the VPN config"
-                                ))
-                            }
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+                // missing. Fail-closed (F1): the gate never lets a VPN session
+                // pass without a verified tunnel.
+                let vpn_failed = vpn_recreate_gate(
+                    &session_id_bg,
+                    use_vpn_bg,
+                    primary_app_id_bg.as_deref(),
+                    &pending_waits,
+                )
+                .await;
                 if let Some(detail) = vpn_failed {
                     s["ready"] = Value::Bool(false);
                     s["launch_failed"] = Value::Bool(true);
@@ -4390,6 +4429,60 @@ struct RecreateWait {
     master_token: Option<String>,
     initial_tokens: Option<Value>,
     app_id: String,
+}
+
+/// The recreate path's VPN gate (ANT-1598 F1, PR #343 review): fail-closed by
+/// construction.
+///
+/// Returns `None` when there is nothing to gate — the session did not opt in,
+/// or the tunnel came up with a verified handshake — and the failure `detail`
+/// otherwise, which the caller records as `launch_failed`. The invariant it
+/// protects: **a VPN session is never marked `ready` without a verified
+/// tunnel.** When `use_vpn` is set but no readiness wait for the primary app
+/// exists, there is no container to bring the tunnel up on; that is a failure,
+/// not a pass. (The pre-fix code returned `None` here and the session went
+/// `ready` with no tunnel — the C1 policy-bypass shape.) The `!primary_restored`
+/// guard in the recreate handler makes this branch unreachable in production
+/// today; the gate fails closed anyway so a future refactor of that guard
+/// cannot silently reintroduce the bypass. Pinned by
+/// `vpn_recreate_gate_fails_closed_without_primary_wait`.
+async fn vpn_recreate_gate(
+    session_id: &str,
+    use_vpn: bool,
+    primary_app_id: Option<&str>,
+    pending_waits: &[RecreateWait],
+) -> Option<String> {
+    if !use_vpn {
+        return None;
+    }
+    let Some(w) = pending_waits
+        .iter()
+        .find(|w| primary_app_id == Some(w.app_id.as_str()))
+    else {
+        // Fail closed: no primary container to bring the tunnel up on. Stop
+        // whatever recreated containers exist so a failed VPN gate does not
+        // leave them running against a dead session.
+        for w in pending_waits {
+            w.provider.stop(&w.instance_id).await;
+        }
+        error!(
+            "[{session_id}] VPN recreate gate: no readiness wait for the primary app ({})",
+            primary_app_id.unwrap_or("<none>")
+        );
+        return Some(
+            "the session's VPN tunnel could not be established: the primary container could not be identified for tunnel bring-up — relaunch the session"
+                .to_string(),
+        );
+    };
+    match crate::vpn::bring_up_tunnel(&w.provider, &w.instance_id, session_id).await {
+        Ok(()) => None,
+        Err(e) => {
+            w.provider.stop(&w.instance_id).await;
+            Some(format!(
+                "the session's VPN tunnel could not be established: {e} — relaunch the session or check the VPN config"
+            ))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5155,6 +5248,58 @@ mod tests {
         assert_eq!(
             dict["provider_config"]["docker_overrides"]["cap_add"],
             serde_json::json!(["NET_ADMIN"])
+        );
+    }
+
+    #[test]
+    fn append_docker_mod_appends_without_clobbering() {
+        // F2: a template/image that already declares mods keeps them; ours is
+        // appended to the pipe-separated list (the image's `/docker-mods`
+        // script splits on `|`, and a colon appears *inside* remote-mod
+        // entries, so colon-splitting would shatter them).
+        let mut env = HashMap::from([(
+            "DOCKER_MODS".to_string(),
+            "linuxserver/mods:universal-code-server".to_string(),
+        )]);
+        let merged = append_docker_mod(&mut env, "vreckan-wg");
+        assert!(merged);
+        assert_eq!(
+            env["DOCKER_MODS"],
+            "linuxserver/mods:universal-code-server|vreckan-wg"
+        );
+    }
+
+    #[test]
+    fn append_docker_mod_is_idempotent_and_starts_empty() {
+        let mut env = HashMap::new();
+        // Empty env: the entry is simply set; `false` = nothing was merged
+        // over (the caller only warns when it replaces an existing list).
+        assert!(!append_docker_mod(&mut env, "vreckan-wg"));
+        assert_eq!(env["DOCKER_MODS"], "vreckan-wg");
+        // Replay (recreate) must not duplicate the entry.
+        assert!(!append_docker_mod(&mut env, "vreckan-wg"));
+        assert_eq!(env["DOCKER_MODS"], "vreckan-wg");
+    }
+
+    #[tokio::test]
+    async fn vpn_recreate_gate_fails_closed_without_primary_wait() {
+        // F1 regression (PR #343 review): a VPN session whose recreate produced
+        // no readiness wait for the primary app must NOT pass the gate — the
+        // pre-fix code returned `None` here and the session was marked `ready`
+        // without a tunnel (the C1 policy-bypass shape).
+        let detail = vpn_recreate_gate("sess-1", true, Some("app-firefox"), &[])
+            .await
+            .expect("empty pending_waits must fail closed (F1)");
+        assert!(detail.contains("relaunch"), "{detail}");
+        assert!(
+            vpn_recreate_gate("sess-1", true, None, &[]).await.is_some(),
+            "missing primary_app_id must fail closed (F1)"
+        );
+        assert!(
+            vpn_recreate_gate("sess-1", false, Some("app-firefox"), &[])
+                .await
+                .is_none(),
+            "non-VPN sessions must not be gated"
         );
     }
 

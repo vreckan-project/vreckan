@@ -821,7 +821,7 @@ stages a per-session copy **`0400`** in the secrets directory, bind-mounts it
 `NET_ADMIN` capability to the container's `docker_overrides.cap_add` (merged, not
 clobbered), and sets `VRECKAN_VPN=1` in the container environment. The key is
 never passed via environment variable. The staged per-session file is removed on
-session stop (best effort).
+session stop and on a failed launch (best effort).
 
 **Failure mode: fail-closed with a loud message.** If the user opts in
 without a stored profile the launch fails with 400 "No VPN is configured.
@@ -833,6 +833,9 @@ waits for a completed handshake; if any step times out (a bad key, an
 unreachable endpoint, or a non-LSIO image without the mod sideload) the session
 is marked `launch_failed` with the tool's own error output rather than marked
 `ready` — the user sees the tunnel problem, not a silent direct-egress tunnel.
+That hold applies at launch/recreate time only; it is **not a kill-switch** — if
+the tunnel is torn down mid-session the container can egress directly (see the
+"No kill-switch" note in [BYOVPN.md](./BYOVPN.md)).
 
 **Rotation & revocation.** Re-saving a key from the VPN panel overwrites the
 stored key file; sessions already running keep the config staged at their

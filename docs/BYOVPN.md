@@ -20,6 +20,13 @@ For a session launched with "Use my VPN" enabled, the server:
    `/mods/vreckan-wg`, advertised via `DOCKER_MODS`/`DOCKER_MODS_SIDELOAD`) whose
    package list apt-installs `wireguard-tools` at boot. The mod is written
    idempotently to `<data_root>/byovpn_mod/vreckan-wg/` on first opt-in.
+   `vreckan-wg` is **appended** to any `DOCKER_MODS` list the app image or
+   template already declares — the list is pipe-separated and the server merges
+   rather than clobbers. Note that `DOCKER_MODS_SIDELOAD=true` is **global** in
+   the image's mod dispatch: after a merge, the app's own remote mod(s) are
+   skipped by `run_mods_local` for that session. That is latent today (no
+   catalog app declares a `DOCKER_MODS` list); the server logs a warning when it
+   merges into a non-empty list.
 5. Grants the container the **`NET_ADMIN`** capability (merged into the app's
    `docker_overrides.cap_add`, never clobbering caps an app already declares) so
    `wg-quick up wg0` can create the net device.
@@ -30,7 +37,7 @@ Launch fails closed with a 400 (loud, non-silent) if the user opts in without a
 stored profile ("No VPN is configured. Add one in the VPN panel first.") or if the
 stored key file is missing ("VPN key not found on the server.") — the app does
 not fall back to direct egress. The staged per-session file is removed on session
-stop (best effort).
+stop and on a failed launch (best effort).
 
 ## How the tunnel is brought up
 
@@ -47,8 +54,8 @@ The bring-up is split between the **image** (tooling) and the **server**
   1. `docker exec -u root wg --version` — confirms the mod-installed tool is
      present (bounded 30 s poll; normally returns on the first probe).
   2. `docker exec -u root wg-quick up wg0` — creates the net device, applies the
-     staged conf, adds the addresses/routes/`nftables` rules, and (for a client
-     with a known `Endpoint`) initiates the handshake. An already-up `wg0`
+     staged conf, adds the addresses/routes, and (for a client with a known
+     `Endpoint`) initiates the handshake. An already-up `wg0`
      (one with a peer) is left alone and the `up` is skipped — `wg-quick` is not
      idempotent, so a second `up` on a live device exits non-zero.
   3. `docker exec -u root wg show wg0` polled for `latest handshake` (bounded 30 s)
@@ -64,6 +71,24 @@ bring-up and re-fails-closed).
 The `wg`/`wg-quick` commands run as **root** (`docker exec -u root`) rather than the
 app's `PUID` user: creating a net device and writing to the WireGuard kernel
 interface need root, and `NET_ADMIN` covers the capability side.
+
+## No kill-switch
+
+`wg-quick` manages **addresses and routes only** — it adds no firewall or
+`nftables` rules, and the server adds none either. There is **no kill-switch**:
+the tunnel covers traffic by routing, not by policy. If `wg0` is torn down
+inside the container after bring-up (anything with exec/root access can run
+`wg-quick down wg0`), the container's regular default route takes over and
+traffic egresses **directly**, un-tunneled, with nothing blocking it. (A peer
+that stays configured but unreachable black-holes the traffic instead — it does
+not leak.) The server verifies the handshake once at bring-up; it does not
+monitor the tunnel for the lifetime of the session.
+
+The fail-closed guarantee therefore applies at **launch/recreate time** — the
+session is never marked `ready` without a verified handshake — not for the
+lifetime of the session. If you need traffic to stop when the tunnel stops,
+enforce it outside the container (host firewall rules, or an app image with a
+built-in kill-switch).
 
 ## Image-dependency note (validated)
 
