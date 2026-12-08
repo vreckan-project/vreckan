@@ -164,6 +164,14 @@ async fn main() -> anyhow::Result<()> {
     // runs immediately at startup; the interval is re-read fresh each tick.
     tokio::spawn(files::background_share_cleanup_job(state.clone()));
 
+    // BYOVPN tunnel-lifetime monitor (ANT-1645): probes `wg show wg0` inside
+    // ready VPN sessions, flags stale/dead tunnels on the session row, runs
+    // bounded `wg-quick down/up` recovery, and emits the operator-facing
+    // degradation/recovery events (docs/ops.md §9). The cadence and the
+    // staleness threshold are re-read fresh each tick (admin-editable, no
+    // restart needed); the first tick runs immediately at startup.
+    tokio::spawn(catalog::background_vpn_tunnel_monitor_job(state.clone()));
+
     // Build the router (the state is cloned; the original stays in scope for
     // the shutdown reap below).
     let app = app::router(state.clone());
