@@ -16,7 +16,10 @@ For a session launched with "Use my VPN" enabled, the server:
    artifact the tunnel bring-up consumes.
 2. Stages a per-session copy **`0400`** in the secrets directory
    (`VRECKAN_BYOVPN_SECRETS_DIR`, default `/data/secrets/byovpn`, created `0700`),
-   named `<session-id>.wg0.conf`.
+   named `<session-id>.wg0.conf`. The file is owned by the **server** user
+   (UID 1000 — the server process runs as this user and the data tree is
+   chowned `1000:1000`); in-container key readability is UID-dependent (see
+   residual 3 below).
 3. Bind-mounts that file **read-only** at `/etc/wireguard/wg0.conf`.
 4. Sideloads the LSIO docker-mod **`vreckan-wg`** (bind-mounted read-only at
    `/mods/vreckan-wg`, advertised via `DOCKER_MODS`/`DOCKER_MODS_SIDELOAD`) whose
@@ -44,7 +47,9 @@ For a session launched with "Use my VPN" enabled, the server:
    group- or other-writable sudoers file is ignored).
 8. During bring-up, points the container's DNS at `byovpn_dns_resolver` when
    set: the original `/etc/resolv.conf` is backed up to
-   `/etc/resolv.conf.vreckan-bak`, then the file is rewritten to the resolver
+   `/etc/resolv.conf.vreckan-bak` **only when no backup exists yet** (a
+   recreate/flap re-runs the rewrite without clobbering the preserved
+   original), then the file is rewritten to the resolver
    (`nameserver <ip>` + `options timeout:1 attempts:2`; the setting must be an
    IP literal). The Docker embedded resolver (`127.0.0.11`) is relayed by
    dockerd from the host network namespace and never traverses the session's
@@ -98,8 +103,10 @@ The bring-up is split between the **image** (tooling) and the **server**
      — confirms the tunnel is actually live.
   4. (only when `byovpn_dns_resolver` is set) `docker exec -u root` rewrites the
      container's resolv.conf — the original copied to
-     `/etc/resolv.conf.vreckan-bak`, then pointed at the resolver (ANT-1648;
-     the resolver must be an IP literal, and the rewrite is fail-closed).
+     `/etc/resolv.conf.vreckan-bak` **only if no backup exists** (a flap does
+     not clobber the preserved original), then pointed at the resolver
+     (ANT-1648; the resolver must be an IP literal, and the rewrite is
+     fail-closed).
   5. `docker exec` `sudo -n true` **as the service user** — the fail-closed
      sudo-posture probe (ANT-1648). Only an exit 1 whose output mentions a
      password (the validated shape is `sudo: a password is required`) proves the
@@ -180,10 +187,13 @@ skip). Per session the ruleset allows exactly:
 
 and then **drops everything else** sourced from that container IP. The drop is
 `ip saddr`-scoped per session, so Docker's own forwarding chains keep working
-for every other container; priority `-100` means an accept verdict terminates
-this hook's evaluation before Docker's `FORWARD` chain sees the packet. Verdicts
-are per-hook: Docker's NAT masquerade in `nat postrouting` still applies to
-allowed traffic (validated live, ANT-1648 V4). An endpoint/container
+for every other container. Priority `-100` places this chain **ahead of**
+Docker's forwarding rules in the forward path; verdicts are not cross-family
+terminal: an accept verdict here lets the packet continue on to Docker's own
+`FORWARD` chains — a separate hook point that still evaluates the packet and
+accepts container egress — while a drop verdict is terminal. Docker's NAT
+masquerade in `nat postrouting` still applies to allowed traffic (validated
+live, ANT-1648 V4). An endpoint/container
 address-family mismatch (IPv4 endpoint vs IPv6 container, or vice versa) logs a
 warning and simply gets no endpoint allow rule — the session drop still covers
 it, fail closed.
@@ -236,13 +246,25 @@ only operator-level access can bypass*:
    default.
 3. **Operator-level access** — host root can edit or delete the table
    (`nft delete table inet vreckan_fw`), and `docker exec -u root` inside a
-   session container is root there: it can rewrite `resolv.conf` back, tear
-   down `wg0`, or read the staged key file. The sudo revocation closes the
-   in-container *app-code* path; enforcement cannot bind the operator.
+   session container is root there: it can rewrite `resolv.conf` back or tear
+   down `wg0`. The sudo revocation closes the in-container *app-code* path to
+   **undoing enforcement** (no passwordless root commands); it does not hide
+   the key from app code — the staged `wg0.conf` is `0400` owned by the server
+   user (UID 1000), so an app user with that UID (LSIO-convention `abc`) can
+   read it (the full visibility contract is in ops.md §9). Enforcement cannot
+   bind the operator.
 4. **The helper is a deployment dependency** — the bundled compose ships
    `vreckan-fw-helper`; a deployment that runs the server outside the bundled
    compose must provide an equivalent exec target (that name, root, `NET_ADMIN`,
    host network, netfilter-capable) or VPN launches fail closed at the apply.
+5. **Stale rules on a failed stop reconcile** — removal works by re-applying
+   the full session map, so if the helper is down when a session stops, that
+   session's saddr rules survive until the next successful reconcile (boot,
+   launch, stop, or restore — each warns loudly when it fails). A later
+   session assigned the same container IP would then inherit the stale
+   allowlist until the next apply — in the **fail-closed** direction (its
+   tunnel endpoint black-holes; it does not leak). Lifetime staleness
+   alerting is tracked separately (ANT-1645).
 
 ## Image-dependency note (validated)
 

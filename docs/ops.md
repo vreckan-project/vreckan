@@ -832,7 +832,8 @@ after the bring-up's posture checks the server applies the session's host egress
 ruleset (the kill-switch; fail-closed at launch). Two settings shape this:
 `byovpn_dns_resolver` (when set, the container's `/etc/resolv.conf` is rewritten
 to that resolver during bring-up — the original kept at
-`/etc/resolv.conf.vreckan-bak`; the value must be an IP literal) and
+`/etc/resolv.conf.vreckan-bak`, copied only when no backup exists so a
+recreate/flap does not clobber it; the value must be an IP literal) and
 `byovpn_firewall_enabled` (default `true`; `false` removes the managed table and
 manages nothing). Both are also editable on the admin Settings page, which
 overrides the `VRECKAN_BYOVPN_*` environment variables. The bundled
@@ -872,9 +873,16 @@ containers** rather than leaving them running against a dead tunnel — see the
 stored key file; sessions already running keep the config staged at their
 launch and pick up the new key on their next launch/reconnect. Deleting the
 VPN from the panel removes both the profile row and the key file. The
-visibility contract is **enforced** (ANT-1648): the private key is never in the
-DB or the API, and the staged `wg0.conf` that carries it is root-owned `0400`
-while the app user's passwordless sudo is revoked — so in-container app code
-cannot read the key. Only operator-level access (`docker exec -u root`, host
-root) can; the in-app panel's own wording is a separate follow-up (ANT-1644
-F-E).
+visibility contract is **enforced as far as staging allows** (ANT-1648): the
+private key is never in the DB or the API, and the staged `wg0.conf` that
+carries it is mode `0400` owned by the **server** user (UID 1000 — the server
+process runs as this user and the data tree is chowned `1000:1000`),
+bind-mounted **read-only** into the container. The guarantee: on the host only
+that user and root can read the key, and a non-root in-container user cannot
+rewrite the staged conf or, with passwordless sudo revoked, tear `wg0` down to
+undo enforcement. Key *readability* by in-container app code is UID-dependent:
+on LSIO-convention images the app user is `abc` (UID 1000), which **owns** the
+`0400` file, so app code there can read the key; an app user with a different
+UID cannot. Root-owned staging — true read enforcement against the app user —
+would need a root write path into the secrets dir and is deferred; the in-app
+panel's own wording is a separate follow-up (ANT-1644 F-E).

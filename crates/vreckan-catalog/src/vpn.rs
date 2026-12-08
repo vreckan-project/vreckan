@@ -735,11 +735,13 @@ const SUDO_PROBE_BUDGET: Duration = Duration::from_secs(15);
 /// The rewrite runs server-side via exec rather than as a `wg-quick`
 /// `PostUp` hook so the mechanism is exactly the one validated live (ANT-1648
 /// V1) and unit-testable through [`ContainerExec`]. It is idempotent (a flap
-/// re-runs it; the backup `cp -f` tolerates an existing one) and needs no
-/// restore path: session stop destroys the container, taking both files with
-/// it. `resolver` must be a validated IP literal — it is interpolated into a
-/// shell command, and an IP has no metacharacters. A hostname resolver would
-/// itself need DNS, which is what this setting exists to control.
+/// re-runs it; the backup is copied **only when absent**, so a recreate
+/// preserves the original resolver config instead of clobbering it with the
+/// already-rewritten file) and needs no restore path: session stop destroys
+/// the container, taking both files with it. `resolver` must be a validated IP
+/// literal — it is interpolated into a shell command, and an IP has no
+/// metacharacters. A hostname resolver would itself need DNS, which is what
+/// this setting exists to control.
 async fn rewrite_container_dns<P: ContainerExec>(
     provider: &P,
     container_id: &str,
@@ -749,7 +751,7 @@ async fn rewrite_container_dns<P: ContainerExec>(
         .parse::<std::net::IpAddr>()
         .map_err(|e| format!("byovpn_dns_resolver '{resolver}' is not a valid IP address: {e}"))?;
     let script = format!(
-        "cp -f /etc/resolv.conf /etc/resolv.conf.vreckan-bak 2>/dev/null; \
+        "[ -f /etc/resolv.conf.vreckan-bak ] || cp /etc/resolv.conf /etc/resolv.conf.vreckan-bak 2>/dev/null; \
 printf 'nameserver {resolver_ip}\\noptions timeout:1 attempts:2\\n' > /etc/resolv.conf"
     );
     match provider
@@ -1841,6 +1843,10 @@ peer: cGDqGDQ+18byLmDWs+jr83Q7h3/gG2BSScMWUgwarVs=
         assert!(rewrite_cmd.starts_with("sh -c "), "{rewrite_cmd}");
         assert!(rewrite_cmd.contains("nameserver 1.1.1.1"), "{rewrite_cmd}");
         assert!(rewrite_cmd.contains("> /etc/resolv.conf"), "{rewrite_cmd}");
+        assert!(
+            rewrite_cmd.contains("[ -f /etc/resolv.conf.vreckan-bak ] ||"),
+            "backup must be copy-if-absent (flap safety): {rewrite_cmd}"
+        );
         assert_eq!(
             rewrite_user.as_deref(),
             Some("root"),
