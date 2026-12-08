@@ -39,6 +39,17 @@ stored key file is missing ("VPN key not found on the server.") — the app does
 not fall back to direct egress. The staged per-session file is removed on session
 stop and on a failed launch (best effort).
 
+**A failed tunnel also tears down what it started, not just the staged file.**
+When the bring-up fails after the container is already up — on launch (the
+readiness task stops the container and records `launch_failed`) **or** on
+recreate (`vpn_recreate_gate`, ANT-1598 F1, stops the recreated containers rather
+than leaving them running against a dead session, and errors loudly when the
+primary container cannot be identified for bring-up) — the session is marked
+`launch_failed` and its containers are stopped. The gate fails closed by
+construction: a `use_vpn` session with no readiness wait for the primary app is a
+failure, never a silent pass (pinned by
+`vpn_recreate_gate_fails_closed_without_primary_wait`).
+
 ## How the tunnel is brought up
 
 The bring-up is split between the **image** (tooling) and the **server**
@@ -46,9 +57,12 @@ The bring-up is split between the **image** (tooling) and the **server**
 
 - **Tooling (image):** the image's `run_mods_local` copies the sideloaded
   `vreckan-wg` mod to `/`, and its `init-mods-package-install` s6 hook
-  apt-installs `wireguard-tools`. That hook is gated **ahead of** `svc-nginx` in
-  the image's s6 dependency graph, so the `wg`/`wg-quick` binaries are present by
-  the time the container passes its readiness health check.
+  apt-installs `wireguard-tools`. On LSIO-style images this hook is **observed**
+  to run ahead of `svc-nginx` in the s6 dependency graph, so the `wg`/`wg-quick`
+  binaries are present by the time the container passes its readiness health
+  check. The exact s6 ordering is an image-internal detail the server does not
+  assume: the bring-up polls for the tool (bounded 30 s, step 1 below)
+  regardless, so it still succeeds on an image whose hook ordering differs.
 - **Bring-up + verification (server):** once the container is ready, the server
   runs `bring_up_tunnel` (crates/vreckan-catalog/src/vpn.rs):
   1. `docker exec -u root wg --version` — confirms the mod-installed tool is
@@ -68,9 +82,38 @@ fallback). The session is never marked `ready` until the handshake has completed
 The same hold applies on container recreate (the ANT-850 recreate path re-runs the
 bring-up and re-fails-closed).
 
+`wg-quick` is a shell script that shells out to tools the image must provide:
+`ip` (iproute2) for link/address/route setup, `sysctl` for the kernel forwarding
+toggles, and `nft` or `iptables-restore` when it applies firewall rules. The
+security pass (ANT-1604) validated this empirically: on an image without
+`sysctl`, `wg-quick up wg0` exits 127 ("command not found") and `wg-quick`'s exit
+trap tears the partially-created device back down — so a missing tool surfaces as
+a non-zero `wg-quick up` (the bring-up's step 2), not a missing `wg` binary, and
+the failure leaves a torn-down partial device rather than a clean "tool absent".
+Ship an app image that provides `ip`, `sysctl`, and `nft`/`iptables-restore`
+alongside the mod install.
+
 The `wg`/`wg-quick` commands run as **root** (`docker exec -u root`) rather than the
 app's `PUID` user: creating a net device and writing to the WireGuard kernel
 interface need root, and `NET_ADMIN` covers the capability side.
+
+## Pre-tunnel egress window
+
+Egress is **not** tunneled for the container's whole life. The container boots
+fully — nginx, selkies, and the app all come up and serve — and passes its
+readiness health check **before** `bring_up_tunnel` runs; until that bring-up
+completes with a verified handshake, the container egresses via its normal
+default route, **directly and un-tunneled**. Every launch and recreate of an
+opted-in session therefore opens a short direct-egress window.
+
+This is the docker-mod trust surface the security pass (ANT-1604, S4) flagged as
+minor/bounded/fail-closed, and it recurs: the `vreckan-wg` mod's
+`init-mods-package-install` hook fires on **every** boot, so each VPN session
+re-runs `apt-get install wireguard-tools` every time the container starts — a
+recurring network + supply-chain touchpoint. It is bounded in that apt verifies
+the Debian/Ubuntu package signatures (a tampered mirror fails the install rather
+than being trusted), and the window is bounded in that a failed bring-up marks
+the session `launch_failed` rather than letting it run `ready` on direct egress.
 
 ## No kill-switch
 
@@ -83,6 +126,16 @@ traffic egresses **directly**, un-tunneled, with nothing blocking it. (A peer
 that stays configured but unreachable black-holes the traffic instead — it does
 not leak.) The server verifies the handshake once at bring-up; it does not
 monitor the tunnel for the lifetime of the session.
+
+The coverage is **AllowedIPs-scoped**. The no-leak / black-hole behavior above
+holds only for a **full-tunnel** profile whose `AllowedIPs` covers the whole
+address space (`0.0.0.0/0` + `::/0` — the default when a `.conf` omits
+`AllowedIPs`). A **partial-prefix** (split-tunnel) profile routes only its
+covered prefixes through `wg0`; traffic outside them follows the container's
+normal default route and egresses **directly**, so it never depended on the
+tunnel in the first place. The "no leak" property is therefore a property of
+full-tunnel routing, not of `wg-quick` or the server — narrow the `AllowedIPs`
+and the uncovered traffic egresses directly by design.
 
 The fail-closed guarantee therefore applies at **launch/recreate time** — the
 session is never marked `ready` without a verified handshake — not for the
