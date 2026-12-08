@@ -87,6 +87,45 @@ pub const VPN_MOD_NAME: &str = "vreckan-wg";
 /// device is needed).
 pub const VPN_MOD_PACKAGE_LIST: &str = "wireguard-tools\n";
 
+/// The LSIO docker-mod that revokes passwordless `sudo` for VPN sessions
+/// (ANT-1648 decision 2-A). The kill-switch polices the session's *network*
+/// egress; this mod polices the *local* one — without it the image grants the
+/// service user `NOPASSWD` root, so anything running in the desktop session can
+/// become root without a password (and undo the network posture from inside,
+/// e.g. by rewriting `resolv.conf` back). The mod ships a sudoers drop-in that
+/// re-states the `%sudo` group rule *without* `NOPASSWD` (drop-ins are read
+/// after `/etc/sudoers`, and the last matching rule wins, so the image's
+/// passwordless line is superseded) and turns on sudo usage logging. Every
+/// VPN session gets it; [`verify_sudo_posture`] fails the session closed when
+/// the revocation did not take effect.
+pub const SUDO_MOD_NAME: &str = "vreckan-sudo";
+
+/// The package list the sudo mod ships: `sudo` itself (the LSIO images carry
+/// it, but the mod must not *depend* on that — the package-install hook is a
+/// no-op when it is already present).
+pub const SUDO_MOD_PACKAGE_LIST: &str = "sudo\n";
+
+/// The sudoers drop-in the mod ships, at `etc/sudoers.d/vreckan-vpn` (the
+/// mod's file tree is copied to `/` by the image's `run_mods_local`, so this
+/// lands at `/etc/sudoers.d/vreckan-vpn`). `0440` root-owned is the shape
+/// sudo requires — a group/other-writable sudoers file is ignored. Validated
+/// live on `lscr.io/linuxserver/firefox:latest` (ANT-1648 V3): the revocation,
+/// the log-line shape, and the placement all confirmed; sudo's default log
+/// target is `/var/log/sudo-usage.log` inside the container (it does not
+/// survive a recreate — recording sudo usage across recreates is a flagged
+/// follow-up).
+pub const SUDO_DROPIN_CONTENT: &str =
+    "%sudo ALL=(ALL:ALL) ALL\nDefaults logfile=/var/log/sudo-usage.log\n";
+
+/// The drop-in's path inside the mod (and, post-copy, inside the container).
+pub const SUDO_DROPIN_REL_PATH: &str = "etc/sudoers.d/vreckan-vpn";
+
+/// The service user every LSIO-based image ships, in the `sudo` group by
+/// image design (verified: uid 1000, groups include `sudo`). The sudo-posture
+/// probe runs as this user — the same identity the desktop session's shell
+/// gets.
+pub const SERVICE_USER: &str = "abc";
+
 /// Sanitize a username for use as a filename *base* component (mirrors the
 /// catalog's `_sanitize_for_filename`). This is lossy — it lowercases, folds
 /// `_`/whitespace to `-`, drops other characters, and truncates at 50 chars —
@@ -138,11 +177,7 @@ fn secret_stem(username: &str) -> String {
 /// single legacy file, so a rename can only rescue one of them; the other
 /// finds no file and re-saves (its earlier key was already overwritten by the
 /// collision). For a non-colliding account the rename is a one-time move.
-fn migrate_secret_file(
-    dir: &std::path::Path,
-    username: &str,
-    ext: &str,
-) -> std::path::PathBuf {
+fn migrate_secret_file(dir: &std::path::Path, username: &str, ext: &str) -> std::path::PathBuf {
     let new_path = dir.join(format!("{}.{}", secret_stem(username), ext));
     let legacy = dir.join(format!("{}.{}", sanitize_for_filename(username), ext));
     if new_path.exists() {
@@ -167,10 +202,8 @@ fn migrate_secret_file(
                 legacy.display(),
                 new_path.display()
             );
-        } else if let Err(e) = std::fs::set_permissions(
-            &new_path,
-            PermissionsExt::from_mode(0o600),
-        ) {
+        } else if let Err(e) = std::fs::set_permissions(&new_path, PermissionsExt::from_mode(0o600))
+        {
             warn!(
                 "could not tighten migrated {} to 0600: {e}",
                 new_path.display()
@@ -278,9 +311,7 @@ fn write_owner_only(path: &std::path::Path, content: &str) -> std::io::Result<()
                 .truncate(true)
                 .open(path)?;
             file.write_all(content.as_bytes())?;
-            if let Err(c) =
-                std::fs::set_permissions(path, PermissionsExt::from_mode(0o600))
-            {
+            if let Err(c) = std::fs::set_permissions(path, PermissionsExt::from_mode(0o600)) {
                 warn!("could not tighten {} to 0600: {c}", path.display());
             }
             Ok(())
@@ -404,8 +435,8 @@ pub fn stage_session_conf(
 
 /// Remove a staged per-session `wg0.conf` (best effort; called on session stop).
 pub fn cleanup_session_conf(settings: &Settings, session_id: &str) {
-    let path = std::path::Path::new(&settings.byovpn_secrets_dir)
-        .join(format!("{session_id}.wg0.conf"));
+    let path =
+        std::path::Path::new(&settings.byovpn_secrets_dir).join(format!("{session_id}.wg0.conf"));
     if path.exists() {
         if let Err(e) = std::fs::remove_file(&path) {
             warn!(
@@ -425,22 +456,29 @@ pub fn cleanup_session_conf(settings: &Settings, session_id: &str) {
 /// read-only bind mount. This is a *static* resource (the same content for every
 /// session) — see [`write_vpn_mod`].
 pub fn vpn_mod_dir(settings: &Settings) -> std::path::PathBuf {
-    std::path::Path::new(&settings.data_root)
-        .join(format!("byovpn_mod/{VPN_MOD_NAME}"))
+    std::path::Path::new(&settings.data_root).join(format!("byovpn_mod/{VPN_MOD_NAME}"))
 }
 
-/// Write `content` to `path` **atomically**: a uniquely-named temp file in the
-/// same directory, then `rename` over the target (ANT-1598 F3).
+/// Write (or rewrite) `content` to `path` atomically with the default
+/// `0644` target mode. See [`write_atomic_mode`] for the mechanism.
+pub(crate) fn write_atomic(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    write_atomic_mode(path, content, 0o644)
+}
+
+/// Write `content` to `path` **atomically** with an explicit target `mode`
+/// (ANT-1598 F3; the mode parameter is ANT-1648 — the sudoers drop-in must
+/// land `0440` or sudo ignores it).
 ///
-/// `mod-repo-packages-to-install.list` drives the image's
-/// `init-mods-package-install` hook at boot, so a torn write (two concurrent
-/// launches of the same session staging the mod at once, or a crash mid-write)
-/// would boot the container with a half-written package list. `rename` is
-/// atomic within a filesystem, so a reader sees either the old or the new file,
-/// never a partial one. The temp name carries a per-process counter, so
-/// concurrent writers in one process never collide; `create_new` makes a
-/// collision an error rather than a silent clobber.
-fn write_atomic(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+/// A uniquely-named temp file in the same directory, written, synced, chmodded,
+/// then `rename`d over the target. `rename` is atomic within a filesystem, so
+/// a reader sees either the old or the new file, never a partial one — which
+/// matters because these files drive container boot (a torn
+/// `mod-repo-packages-to-install.list` boots the container with a half-written
+/// package list) and kernel state (a torn ruleset fails `nft -f`). The temp
+/// name carries a per-process counter, so concurrent writers in one process
+/// never collide; `create_new` makes a collision an error rather than a silent
+/// clobber.
+fn write_atomic_mode(path: &std::path::Path, content: &str, mode: u32) -> std::io::Result<()> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let dir = path
         .parent()
@@ -458,6 +496,10 @@ fn write_atomic(path: &std::path::Path, content: &str) -> std::io::Result<()> {
         .and_then(|_| file.sync_all());
     drop(file);
     if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::set_permissions(&tmp, PermissionsExt::from_mode(mode)) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
@@ -481,6 +523,45 @@ pub fn write_vpn_mod(settings: &Settings) -> std::io::Result<std::path::PathBuf>
     let existing = std::fs::read_to_string(&list_path).ok();
     if existing.as_deref() != Some(VPN_MOD_PACKAGE_LIST) {
         write_atomic(&list_path, VPN_MOD_PACKAGE_LIST)?;
+    }
+    Ok(dir)
+}
+
+/// The on-disk location of the sudo-revocation mod, alongside [`vpn_mod_dir`]
+/// under the data root (static resource, shared by every session).
+pub fn sudo_mod_dir(settings: &Settings) -> std::path::PathBuf {
+    std::path::Path::new(&settings.data_root).join(format!("byovpn_mod/{SUDO_MOD_NAME}"))
+}
+
+/// Ensure the sudo-revocation mod exists on disk and return its directory
+/// (ANT-1648 2-A). Mirrors [`write_vpn_mod`]: idempotent, atomic writes, only
+/// rewriting when the content (or, for the drop-in, the mode) drifted — the
+/// drop-in must be `0440` root-owned or sudo ignores it, and a stale looser
+/// mode from an older writer is corrected on the next launch.
+pub fn write_sudo_mod(settings: &Settings) -> std::io::Result<std::path::PathBuf> {
+    let dir = sudo_mod_dir(settings);
+    std::fs::create_dir_all(&dir)?;
+    let list_path = dir.join("mod-repo-packages-to-install.list");
+    let existing = std::fs::read_to_string(&list_path).ok();
+    if existing.as_deref() != Some(SUDO_MOD_PACKAGE_LIST) {
+        write_atomic(&list_path, SUDO_MOD_PACKAGE_LIST)?;
+    }
+    let dropin_path = dir.join(SUDO_DROPIN_REL_PATH);
+    if let Some(parent) = dropin_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let drifts = match (
+        std::fs::read_to_string(&dropin_path),
+        std::fs::metadata(&dropin_path),
+    ) {
+        (Ok(content), Ok(meta)) => {
+            use std::os::unix::fs::PermissionsExt;
+            content != SUDO_DROPIN_CONTENT || meta.permissions().mode() & 0o7777 != 0o440
+        }
+        _ => true,
+    };
+    if drifts {
+        write_atomic_mode(&dropin_path, SUDO_DROPIN_CONTENT, 0o440)?;
     }
     Ok(dir)
 }
@@ -536,7 +617,11 @@ async fn wait_for_wg_tool<P: ContainerExec>(
     let mut last: String;
     loop {
         last = match provider
-            .container_exec(container_id, &["wg".into(), "--version".into()], Some("root"))
+            .container_exec(
+                container_id,
+                &["wg".into(), "--version".into()],
+                Some("root"),
+            )
             .await
         {
             Some((0, out)) => return Ok(out.trim().to_string()),
@@ -555,8 +640,9 @@ async fn wait_for_wg_tool<P: ContainerExec>(
 ///
 /// `wg-quick up wg0` creates the net device, applies the conf, and (for a
 /// client with a known `Endpoint`) initiates the handshake. It manages
-/// **addresses and routes only** — it adds no firewall/`nftables` rules, so
-/// there is no kill-switch: see the "No kill-switch" note in `docs/BYOVPN.md`.
+/// **addresses and routes only** — it adds no firewall/`nftables` rules; the
+/// host-side kill-switch is a separate layer ([`crate::vpn_fw`], applied by
+/// the caller once the handshake is verified).
 /// All of that needs `NET_ADMIN` + root, so it runs via `docker exec -u root`.
 /// `wg-quick` is not idempotent (a second `up` on an already-up device exits
 /// non-zero), so an existing `wg0` with a peer is left alone and we go straight
@@ -567,7 +653,11 @@ async fn wait_for_handshake<P: ContainerExec>(
     budget: Duration,
 ) -> Result<String, String> {
     let already_up = provider
-        .container_exec(container_id, &["wg".into(), "show".into(), "wg0".into()], Some("root"))
+        .container_exec(
+            container_id,
+            &["wg".into(), "show".into(), "wg0".into()],
+            Some("root"),
+        )
         .await
         .map(|(code, out)| code == 0 && out.contains("peer:"))
         .unwrap_or(false);
@@ -582,7 +672,10 @@ async fn wait_for_handshake<P: ContainerExec>(
         {
             Some((0, _)) => {}
             Some((code, out)) => {
-                return Err(format!("wg-quick up wg0 failed (exit {code}): {}", out.trim()))
+                return Err(format!(
+                    "wg-quick up wg0 failed (exit {code}): {}",
+                    out.trim()
+                ))
             }
             None => return Err("wg-quick up wg0 produced no exec result".into()),
         }
@@ -620,12 +713,145 @@ async fn wait_for_handshake<P: ContainerExec>(
 const TOOL_BUDGET: Duration = Duration::from_secs(30);
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(30);
 
+/// Budget for the sudo-posture probe (ANT-1648 2-A). The mod applies at boot,
+/// ahead of the readiness gate, so the probe normally passes on its first
+/// attempt; the bounded poll is the same defensive margin
+/// [`wait_for_wg_tool`] uses, and only inconclusive outcomes (an odd exit code,
+/// a missing exec result) are retried within it — the verdicts that fail
+/// closed return immediately.
+const SUDO_PROBE_BUDGET: Duration = Duration::from_secs(15);
+
+/// Point the container's DNS at the operator-chosen resolver (ANT-1648 V1).
+///
+/// Why this exists: with the Docker embedded resolver, the session's queries
+/// are relayed by dockerd **from the host network namespace**, so they never
+/// traverse the host's `forward` hook — the kill-switch cannot see or filter
+/// them, and their answers bypass the tunnel (validated live: the embedded
+/// resolver leaks, the rewrite fails closed). Rewriting `resolv.conf` to the
+/// configured resolver makes the queries ordinary forwarded traffic the
+/// kill-switch can allow (and, under a full-tunnel `AllowedIPs`, ride the
+/// tunnel itself).
+///
+/// The rewrite runs server-side via exec rather than as a `wg-quick`
+/// `PostUp` hook so the mechanism is exactly the one validated live (ANT-1648
+/// V1) and unit-testable through [`ContainerExec`]. It is idempotent (a flap
+/// re-runs it; the backup `cp -f` tolerates an existing one) and needs no
+/// restore path: session stop destroys the container, taking both files with
+/// it. `resolver` must be a validated IP literal — it is interpolated into a
+/// shell command, and an IP has no metacharacters. A hostname resolver would
+/// itself need DNS, which is what this setting exists to control.
+async fn rewrite_container_dns<P: ContainerExec>(
+    provider: &P,
+    container_id: &str,
+    resolver: &str,
+) -> Result<(), String> {
+    let resolver_ip = resolver
+        .parse::<std::net::IpAddr>()
+        .map_err(|e| format!("byovpn_dns_resolver '{resolver}' is not a valid IP address: {e}"))?;
+    let script = format!(
+        "cp -f /etc/resolv.conf /etc/resolv.conf.vreckan-bak 2>/dev/null; \
+printf 'nameserver {resolver_ip}\\noptions timeout:1 attempts:2\\n' > /etc/resolv.conf"
+    );
+    match provider
+        .container_exec(
+            container_id,
+            &["sh".into(), "-c".into(), script],
+            Some("root"),
+        )
+        .await
+    {
+        Some((0, _)) => Ok(()),
+        Some((code, out)) => Err(format!(
+            "the container DNS rewrite to {resolver_ip} failed (exit {code}): {}",
+            out.trim()
+        )),
+        None => Err("the container DNS rewrite produced no exec result".into()),
+    }
+}
+
+/// Verify the sudo posture the [`SUDO_MOD_NAME`] mod must have produced
+/// (ANT-1648 2-A): the service user ([`SERVICE_USER`]) must **not** have
+/// passwordless sudo.
+///
+/// Verdicts (fail closed — anything that is not a proven revocation fails the
+/// session):
+///
+/// * exit `0` — passwordless sudo is still granted: the mod did not apply.
+///   Loud, immediate failure.
+/// * exit `127`/`126` — the `sudo` binary is absent or not executable: the
+///   mod's package install failed. Loud, immediate failure.
+/// * exit `1` **and** the output mentions a password (the validated shape is
+///   `sudo: a password is required`) — revoked: pass. The strict output check
+///   matters: a sudoers *parse error* also exits 1, and a user missing from
+///   sudoers entirely also exits 1 — neither proves the revocation took, so
+///   both are treated as inconclusive rather than passed.
+/// * anything else (odd codes, `None` exec infrastructure) — retried within
+///   [`SUDO_PROBE_BUDGET`], then failed with the last outcome surfaced.
+async fn verify_sudo_posture<P: ContainerExec>(
+    provider: &P,
+    container_id: &str,
+    budget: Duration,
+) -> Result<(), String> {
+    let start = std::time::Instant::now();
+    let mut last: String;
+    loop {
+        last = match provider
+            .container_exec(
+                container_id,
+                &["sudo".into(), "-n".into(), "true".into()],
+                Some(SERVICE_USER),
+            )
+            .await
+        {
+            Some((0, _)) => {
+                return Err(
+                    "passwordless sudo is still granted to the service user — the vreckan-sudo mod did not apply (check DOCKER_MODS and the container's mod-install log)".to_string(),
+                )
+            }
+            Some((127, out)) => {
+                return Err(format!(
+                    "sudo is absent from the container (exit 127: {}) — the vreckan-sudo mod's package install failed",
+                    out.trim()
+                ))
+            }
+            Some((126, out)) => {
+                return Err(format!(
+                    "sudo is not executable in the container (exit 126: {}) — the vreckan-sudo mod is broken",
+                    out.trim()
+                ))
+            }
+            Some((1, out)) if out.to_lowercase().contains("password") => return Ok(()),
+            Some((code, out)) => format!("sudo probe exited {code}: {}", out.trim()),
+            None => "sudo probe produced no exec result".to_string(),
+        };
+        if start.elapsed() >= budget {
+            return Err(format!(
+                "the sudo posture could not be verified within {}: {last}",
+                budget.as_secs()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 /// Establish the in-container WireGuard tunnel for a ready container and
-/// verify the handshake (ANT-1598). This is the server-side counterpart to the
-/// mod install: once the container is ready we (1) confirm the `wg` tool the mod
+/// verify the handshake (ANT-1598), then verify the session's remaining
+/// security posture (ANT-1648): the optional container DNS rewrite and the
+/// sudo-revocation probe. This is the server-side counterpart to the mod
+/// install: once the container is ready we (1) confirm the `wg` tool the mod
 /// apt-installed is present, (2) bring `wg0` up as root from the staged conf,
-/// and (3) confirm a live handshake. Fail-closed: any step that does not succeed
-/// within its budget yields an `Err` the caller turns into a failed session.
+/// (3) confirm a live handshake, (4) point the container's DNS at the
+/// configured resolver (when one is set), and (5) confirm passwordless sudo is
+/// revoked. Fail-closed: any step that does not succeed within its budget
+/// yields an `Err` the caller turns into a failed session.
+///
+/// `dns_resolver` is the trimmed [`Settings::byovpn_dns_resolver`] value
+/// (`None`/empty = leave the container on the Docker embedded resolver, whose
+/// queries bypass the host-side kill-switch — the documented residual).
+///
+/// The host-side egress enforcement itself lives in [`crate::vpn_fw`] (the
+/// kill-switch ruleset is applied by the caller right after this returns — it
+/// needs the session identity and container IP, which this function does not).
 ///
 /// Generic over [`ContainerExec`] so the invariant is testable without a Docker
 /// daemon (ANT-1598 F6); [`DockerProvider`] is the only production implementor.
@@ -633,6 +859,7 @@ pub async fn bring_up_tunnel<P: ContainerExec>(
     provider: &P,
     container_id: &str,
     session_id: &str,
+    dns_resolver: Option<&str>,
 ) -> Result<(), String> {
     bring_up_tunnel_with_budgets(
         provider,
@@ -640,6 +867,8 @@ pub async fn bring_up_tunnel<P: ContainerExec>(
         session_id,
         TOOL_BUDGET,
         HANDSHAKE_BUDGET,
+        SUDO_PROBE_BUDGET,
+        dns_resolver,
     )
     .await
 }
@@ -653,11 +882,19 @@ async fn bring_up_tunnel_with_budgets<P: ContainerExec>(
     session_id: &str,
     tool_budget: Duration,
     handshake_budget: Duration,
+    sudo_budget: Duration,
+    dns_resolver: Option<&str>,
 ) -> Result<(), String> {
     let version = wait_for_wg_tool(provider, container_id, tool_budget).await?;
     info!("[{session_id}] BYOVPN: wg tool present in container ({version}); bringing up wg0");
     wait_for_handshake(provider, container_id, handshake_budget).await?;
     info!("[{session_id}] BYOVPN: wg0 handshake complete");
+    if let Some(resolver) = dns_resolver.map(str::trim).filter(|r| !r.is_empty()) {
+        rewrite_container_dns(provider, container_id, resolver).await?;
+        info!("[{session_id}] BYOVPN: container DNS pointed at the configured resolver");
+    }
+    verify_sudo_posture(provider, container_id, sudo_budget).await?;
+    info!("[{session_id}] BYOVPN: sudo posture verified (passwordless sudo revoked)");
     Ok(())
 }
 
@@ -816,11 +1053,7 @@ pub async fn get_vpn(State(state): State<AppState>, headers: HeaderMap) -> Respo
 }
 
 /// `PUT /api/vpn` — create / update / rotate the caller's VPN.
-pub async fn put_vpn(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+pub async fn put_vpn(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     let user = match auth::verify_token(&state, &headers).await {
         Ok(u) => u,
         Err(e) => return auth_error_response(&e),
@@ -905,7 +1138,10 @@ pub async fn put_vpn(
     let incoming_key = if !parsed.private_key.trim().is_empty() {
         Some(parsed.private_key.trim().to_string())
     } else {
-        req.key.as_deref().map(|k| k.trim().to_string()).filter(|k| !k.is_empty())
+        req.key
+            .as_deref()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
     };
     if let Some(k) = &incoming_key {
         if let Err(e) = write_key(&state.settings, &uname, k) {
@@ -938,7 +1174,10 @@ pub async fn put_vpn(
     let incoming_psk = if !parsed.psk.trim().is_empty() {
         Some(parsed.psk.trim().to_string())
     } else {
-        req.psk.as_deref().map(|k| k.trim().to_string()).filter(|k| !k.is_empty())
+        req.psk
+            .as_deref()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
     };
     if let Some(p) = &incoming_psk {
         if let Err(e) = write_psk(&state.settings, &uname, p) {
@@ -965,7 +1204,13 @@ pub async fn put_vpn(
     // Derive the label: an explicit one wins; otherwise the endpoint host.
     let label = match &req.label {
         Some(l) if !l.trim().is_empty() => l.trim().to_string(),
-        _ => parsed.endpoint.split(':').next().unwrap_or("VPN").trim().to_string(),
+        _ => parsed
+            .endpoint
+            .split(':')
+            .next()
+            .unwrap_or("VPN")
+            .trim()
+            .to_string(),
     };
     let profile = VpnProfile {
         label,
@@ -988,7 +1233,10 @@ pub async fn put_vpn(
         )
         .await;
     }
-    info!("[{uname}] BYOVPN profile saved (endpoint {})", profile.endpoint);
+    info!(
+        "[{uname}] BYOVPN profile saved (endpoint {})",
+        profile.endpoint
+    );
     e2ee::encrypt_response(
         &state,
         &headers,
@@ -1045,10 +1293,7 @@ pub async fn delete_vpn(
 
 /// The BYOVPN router (mounted under `/api` alongside the catalog routes).
 pub fn vpn_router() -> Router<AppState> {
-    Router::new().route(
-        "/vpn",
-        get(get_vpn).put(put_vpn).delete(delete_vpn),
-    )
+    Router::new().route("/vpn", get(get_vpn).put(put_vpn).delete(delete_vpn))
 }
 
 #[cfg(test)]
@@ -1080,10 +1325,7 @@ Endpoint = vpn.example.com:51820
 
     #[test]
     fn parse_conf_reads_presharedkey() {
-        let conf = format!(
-            "{}PreSharedKey = psk-1234\n",
-            sample_conf()
-        );
+        let conf = format!("{}PreSharedKey = psk-1234\n", sample_conf());
         let p = parse_conf(&conf).unwrap();
         // A PreSharedKey line is now captured rather than dropped.
         assert_eq!(p.psk, "psk-1234");
@@ -1181,16 +1423,21 @@ Endpoint = vpn.example.com:51820
         let legacy = dir.join(format!("{}.key", sanitize_for_filename("Alice_1")));
         std::fs::write(&legacy, "legacy-key-value\n").unwrap();
         // First read on the new code path migrates it and returns the value.
-        assert_eq!(read_key(&settings, "Alice_1").as_deref(), Some("legacy-key-value"));
+        assert_eq!(
+            read_key(&settings, "Alice_1").as_deref(),
+            Some("legacy-key-value")
+        );
         let migrated = dir.join(format!("{}.key", secret_stem("Alice_1")));
-        assert!(migrated.exists(), "legacy key must be renamed to the collision-free name");
-        assert!(!legacy.exists(), "legacy key name must be gone after migration");
+        assert!(
+            migrated.exists(),
+            "legacy key must be renamed to the collision-free name"
+        );
+        assert!(
+            !legacy.exists(),
+            "legacy key name must be gone after migration"
+        );
         // The migrated file keeps its owner-only mode.
-        let mode = std::fs::metadata(&migrated)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
+        let mode = std::fs::metadata(&migrated).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1203,8 +1450,14 @@ Endpoint = vpn.example.com:51820
         // save overwrote the first user's stored private key.
         write_key(&settings, "Foo_B", "key-of-foo-under").unwrap();
         write_key(&settings, "Foo-B", "key-of-foo-hyphen").unwrap();
-        assert_eq!(read_key(&settings, "Foo_B").as_deref(), Some("key-of-foo-under"));
-        assert_eq!(read_key(&settings, "Foo-B").as_deref(), Some("key-of-foo-hyphen"));
+        assert_eq!(
+            read_key(&settings, "Foo_B").as_deref(),
+            Some("key-of-foo-under")
+        );
+        assert_eq!(
+            read_key(&settings, "Foo-B").as_deref(),
+            Some("key-of-foo-hyphen")
+        );
         let fa = dir.join(format!("{}.key", secret_stem("Foo_B")));
         let fb = dir.join(format!("{}.key", secret_stem("Foo-B")));
         assert!(fa.exists() && fb.exists() && fa != fb);
@@ -1217,8 +1470,14 @@ Endpoint = vpn.example.com:51820
         let settings = settings_with_secrets_dir(&dir);
         write_psk(&settings, "ALICE", "psk-of-alice-upper").unwrap();
         write_psk(&settings, "alice", "psk-of-alice-lower").unwrap();
-        assert_eq!(read_psk(&settings, "ALICE").as_deref(), Some("psk-of-alice-upper"));
-        assert_eq!(read_psk(&settings, "alice").as_deref(), Some("psk-of-alice-lower"));
+        assert_eq!(
+            read_psk(&settings, "ALICE").as_deref(),
+            Some("psk-of-alice-upper")
+        );
+        assert_eq!(
+            read_psk(&settings, "alice").as_deref(),
+            Some("psk-of-alice-lower")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1238,7 +1497,10 @@ Endpoint = vpn.example.com:51820
     fn vpn_mod_dir_lives_under_data_root() {
         let dir = temp_secrets_dir("modpath");
         let settings = settings_with_data_root(&dir);
-        assert_eq!(vpn_mod_dir(&settings), dir.join("byovpn_mod").join("vreckan-wg"));
+        assert_eq!(
+            vpn_mod_dir(&settings),
+            dir.join("byovpn_mod").join("vreckan-wg")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1249,10 +1511,16 @@ Endpoint = vpn.example.com:51820
         // First write creates the dir + the package list.
         let mod_dir = write_vpn_mod(&settings).unwrap();
         let list = mod_dir.join("mod-repo-packages-to-install.list");
-        assert_eq!(std::fs::read_to_string(&list).unwrap(), VPN_MOD_PACKAGE_LIST);
+        assert_eq!(
+            std::fs::read_to_string(&list).unwrap(),
+            VPN_MOD_PACKAGE_LIST
+        );
         // Second call is a no-op: same dir, content unchanged, no error.
         assert_eq!(write_vpn_mod(&settings).unwrap(), mod_dir);
-        assert_eq!(std::fs::read_to_string(&list).unwrap(), VPN_MOD_PACKAGE_LIST);
+        assert_eq!(
+            std::fs::read_to_string(&list).unwrap(),
+            VPN_MOD_PACKAGE_LIST
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1266,7 +1534,10 @@ Endpoint = vpn.example.com:51820
         // binary ships a new list) — the write must overwrite it.
         std::fs::write(&list, "old-package\n").unwrap();
         write_vpn_mod(&settings).unwrap();
-        assert_eq!(std::fs::read_to_string(&list).unwrap(), VPN_MOD_PACKAGE_LIST);
+        assert_eq!(
+            std::fs::read_to_string(&list).unwrap(),
+            VPN_MOD_PACKAGE_LIST
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1362,14 +1633,22 @@ peer: cGDqGDQ+18byLmDWs+jr83Q7h3/gG2BSScMWUgwarVs=
     #[tokio::test]
     async fn bring_up_tunnel_happy_path_verifies_handshake() {
         let fake = FakeExec::new(vec![
-            ok(WG_VERSION_OUT),                       // wg --version
-            Some((1, WG_SHOW_NO_DEVICE.to_string())), // wg show wg0 → no device yet
-            ok(""),                                   // wg-quick up wg0
-            ok(WG_SHOW_HANDSHAKE),                    // wg show wg0 → handshake
+            ok(WG_VERSION_OUT),                                    // wg --version
+            Some((1, WG_SHOW_NO_DEVICE.to_string())),              // wg show wg0 → no device yet
+            ok(""),                                                // wg-quick up wg0
+            ok(WG_SHOW_HANDSHAKE),                                 // wg show wg0 → handshake
+            Some((1, "sudo: a password is required".to_string())), // sudo -n true → revoked
         ]);
-        let r =
-            bring_up_tunnel_with_budgets(&fake, "cid-1", "sess-1", Duration::ZERO, Duration::ZERO)
-                .await;
+        let r = bring_up_tunnel_with_budgets(
+            &fake,
+            "cid-1",
+            "sess-1",
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+            None,
+        )
+        .await;
         assert!(r.is_ok(), "{r:?}");
         assert_eq!(
             fake.commands(),
@@ -1378,6 +1657,7 @@ peer: cGDqGDQ+18byLmDWs+jr83Q7h3/gG2BSScMWUgwarVs=
                 "wg show wg0".to_string(),
                 "wg-quick up wg0".to_string(),
                 "wg show wg0".to_string(),
+                "sudo -n true".to_string(),
             ]
         );
     }
@@ -1386,9 +1666,16 @@ peer: cGDqGDQ+18byLmDWs+jr83Q7h3/gG2BSScMWUgwarVs=
     async fn bring_up_tunnel_fails_when_wg_tool_missing() {
         // The non-LSIO-image shape: the mod install was a no-op, `wg` is absent.
         let fake = FakeExec::new(vec![Some((127, "bash: wg: command not found".to_string()))]);
-        let r =
-            bring_up_tunnel_with_budgets(&fake, "cid-1", "sess-1", Duration::ZERO, Duration::ZERO)
-                .await;
+        let r = bring_up_tunnel_with_budgets(
+            &fake,
+            "cid-1",
+            "sess-1",
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+            None,
+        )
+        .await;
         let e = r.unwrap_err();
         assert!(e.contains("wg --version exited 127"), "{e}");
         assert!(e.contains("command not found"), "{e}");
@@ -1401,9 +1688,16 @@ peer: cGDqGDQ+18byLmDWs+jr83Q7h3/gG2BSScMWUgwarVs=
         // `None` = the exec itself failed (daemon error, no output stream):
         // inconclusive must fail closed, not pass.
         let fake = FakeExec::new(vec![None]);
-        let r =
-            bring_up_tunnel_with_budgets(&fake, "cid-1", "sess-1", Duration::ZERO, Duration::ZERO)
-                .await;
+        let r = bring_up_tunnel_with_budgets(
+            &fake,
+            "cid-1",
+            "sess-1",
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+            None,
+        )
+        .await;
         assert!(r.unwrap_err().contains("produced no exec result"));
     }
 
@@ -1414,9 +1708,16 @@ peer: cGDqGDQ+18byLmDWs+jr83Q7h3/gG2BSScMWUgwarVs=
             Some((1, WG_SHOW_NO_DEVICE.to_string())),
             Some((1, "RTNETLINK answers: Operation not permitted".to_string())),
         ]);
-        let r =
-            bring_up_tunnel_with_budgets(&fake, "cid-1", "sess-1", Duration::ZERO, Duration::ZERO)
-                .await;
+        let r = bring_up_tunnel_with_budgets(
+            &fake,
+            "cid-1",
+            "sess-1",
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+            None,
+        )
+        .await;
         let e = r.unwrap_err();
         assert!(e.contains("wg-quick up wg0 failed (exit 1)"), "{e}");
         assert!(e.contains("Operation not permitted"), "{e}");
@@ -1433,9 +1734,16 @@ peer: cGDqGDQ+18byLmDWs+jr83Q7h3/gG2BSScMWUgwarVs=
             ok(""),
             ok(WG_SHOW_PEER_NO_HANDSHAKE), // poll: peer, no handshake — forever
         ]);
-        let r =
-            bring_up_tunnel_with_budgets(&fake, "cid-1", "sess-1", Duration::ZERO, Duration::ZERO)
-                .await;
+        let r = bring_up_tunnel_with_budgets(
+            &fake,
+            "cid-1",
+            "sess-1",
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+            None,
+        )
+        .await;
         let e = r.unwrap_err();
         assert!(e.contains("handshake did not complete"), "{e}");
         // The timeout detail surfaces the last `wg show` output (the peer state).
@@ -1451,10 +1759,18 @@ peer: cGDqGDQ+18byLmDWs+jr83Q7h3/gG2BSScMWUgwarVs=
             ok(WG_VERSION_OUT),
             ok(WG_SHOW_PEER_NO_HANDSHAKE), // already_up probe: exit 0 + "peer:"
             ok(WG_SHOW_HANDSHAKE),         // poll: handshake present
+            Some((1, "sudo: a password is required".to_string())), // sudo -n true → revoked
         ]);
-        let r =
-            bring_up_tunnel_with_budgets(&fake, "cid-1", "sess-1", Duration::ZERO, Duration::ZERO)
-                .await;
+        let r = bring_up_tunnel_with_budgets(
+            &fake,
+            "cid-1",
+            "sess-1",
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+            None,
+        )
+        .await;
         assert!(r.is_ok(), "{r:?}");
         assert!(
             !fake.commands().iter().any(|c| c.contains("wg-quick")),
@@ -1473,6 +1789,7 @@ peer: cGDqGDQ+18byLmDWs+jr83Q7h3/gG2BSScMWUgwarVs=
             ok(""),
             ok(WG_SHOW_PEER_NO_HANDSHAKE),
             ok(WG_SHOW_HANDSHAKE),
+            Some((1, "sudo: a password is required".to_string())), // sudo -n true → revoked
         ]);
         let r = bring_up_tunnel_with_budgets(
             &fake,
@@ -1480,6 +1797,8 @@ peer: cGDqGDQ+18byLmDWs+jr83Q7h3/gG2BSScMWUgwarVs=
             "sess-1",
             Duration::ZERO,
             Duration::from_secs(10),
+            Duration::ZERO,
+            None,
         )
         .await;
         assert!(r.is_ok(), "{r:?}");
@@ -1492,6 +1811,241 @@ peer: cGDqGDQ+18byLmDWs+jr83Q7h3/gG2BSScMWUgwarVs=
             "{:?}",
             fake.commands()
         );
+    }
+
+    // --- container DNS rewrite + sudo posture (ANT-1648) ---
+
+    #[tokio::test]
+    async fn bring_up_rewrites_dns_when_resolver_set() {
+        let fake = FakeExec::new(vec![
+            ok(WG_VERSION_OUT),
+            Some((1, WG_SHOW_NO_DEVICE.to_string())),
+            ok(""),
+            ok(WG_SHOW_HANDSHAKE),
+            ok(""),                                                // DNS rewrite
+            Some((1, "sudo: a password is required".to_string())), // sudo probe
+        ]);
+        let r = bring_up_tunnel_with_budgets(
+            &fake,
+            "cid-1",
+            "sess-1",
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+            Some("1.1.1.1"),
+        )
+        .await;
+        assert!(r.is_ok(), "{r:?}");
+        let calls = fake.calls.lock().unwrap();
+        let (rewrite_cmd, rewrite_user) = &calls[4];
+        assert!(rewrite_cmd.starts_with("sh -c "), "{rewrite_cmd}");
+        assert!(rewrite_cmd.contains("nameserver 1.1.1.1"), "{rewrite_cmd}");
+        assert!(rewrite_cmd.contains("> /etc/resolv.conf"), "{rewrite_cmd}");
+        assert_eq!(
+            rewrite_user.as_deref(),
+            Some("root"),
+            "the rewrite runs as root"
+        );
+        let (probe_cmd, probe_user) = &calls[5];
+        assert_eq!(probe_cmd, "sudo -n true");
+        assert_eq!(
+            probe_user.as_deref(),
+            Some(SERVICE_USER),
+            "the probe runs as the service user"
+        );
+    }
+
+    #[tokio::test]
+    async fn bring_up_fails_when_dns_rewrite_fails() {
+        let fake = FakeExec::new(vec![
+            ok(WG_VERSION_OUT),
+            Some((1, WG_SHOW_NO_DEVICE.to_string())),
+            ok(""),
+            ok(WG_SHOW_HANDSHAKE),
+            Some((
+                1,
+                "sh: 1: cannot open /etc/resolv.conf: Permission denied".to_string(),
+            )),
+        ]);
+        let r = bring_up_tunnel_with_budgets(
+            &fake,
+            "cid-1",
+            "sess-1",
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+            Some("1.1.1.1"),
+        )
+        .await;
+        let e = r.unwrap_err();
+        assert!(e.contains("DNS rewrite to 1.1.1.1 failed"), "{e}");
+        // Fail closed: the sudo probe must not run once DNS failed.
+        assert!(
+            !fake.commands().iter().any(|c| c.contains("sudo")),
+            "{:?}",
+            fake.commands()
+        );
+    }
+
+    #[tokio::test]
+    async fn bring_up_fails_fast_on_invalid_resolver() {
+        // The resolver is interpolated into a shell script, so it must be a
+        // validated IP literal — anything else fails before any exec runs.
+        let fake = FakeExec::new(vec![
+            ok(WG_VERSION_OUT),
+            Some((1, WG_SHOW_NO_DEVICE.to_string())),
+            ok(""),
+            ok(WG_SHOW_HANDSHAKE),
+        ]);
+        let r = bring_up_tunnel_with_budgets(
+            &fake,
+            "cid-1",
+            "sess-1",
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+            Some("1.1.1.1; rm -rf /"),
+        )
+        .await;
+        let e = r.unwrap_err();
+        assert!(e.contains("not a valid IP address"), "{e}");
+        assert!(
+            !fake.commands().iter().any(|c| c.contains("resolv.conf")),
+            "an invalid resolver must fail before any exec: {:?}",
+            fake.commands()
+        );
+    }
+
+    #[tokio::test]
+    async fn bring_up_fails_when_sudo_posture_not_revoked() {
+        // Exit 0 on `sudo -n true` = passwordless sudo still granted: the
+        // vreckan-sudo mod did not apply. Loud, immediate failure.
+        let fake = FakeExec::new(vec![
+            ok(WG_VERSION_OUT),
+            Some((1, WG_SHOW_NO_DEVICE.to_string())),
+            ok(""),
+            ok(WG_SHOW_HANDSHAKE),
+            Some((0, String::new())),
+        ]);
+        let r = bring_up_tunnel_with_budgets(
+            &fake,
+            "cid-1",
+            "sess-1",
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+            None,
+        )
+        .await;
+        let e = r.unwrap_err();
+        assert!(e.contains("passwordless sudo is still granted"), "{e}");
+        assert!(e.contains("vreckan-sudo"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn bring_up_fails_when_sudo_binary_absent() {
+        let fake = FakeExec::new(vec![
+            ok(WG_VERSION_OUT),
+            Some((1, WG_SHOW_NO_DEVICE.to_string())),
+            ok(""),
+            ok(WG_SHOW_HANDSHAKE),
+            Some((127, "sh: sudo: command not found".to_string())),
+        ]);
+        let r = bring_up_tunnel_with_budgets(
+            &fake,
+            "cid-1",
+            "sess-1",
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+            None,
+        )
+        .await;
+        let e = r.unwrap_err();
+        assert!(e.contains("sudo is absent"), "{e}");
+        assert!(e.contains("package install failed"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn bring_up_fails_when_sudo_probe_inconclusive() {
+        // Exit 1 WITHOUT a password complaint = a sudoers parse error (or a
+        // user missing from sudoers entirely): inconclusive, so it must fail
+        // closed — not be read as "revoked". With a zero budget the
+        // fail-closed verdict returns immediately instead of polling.
+        let fake = FakeExec::new(vec![
+            ok(WG_VERSION_OUT),
+            Some((1, WG_SHOW_NO_DEVICE.to_string())),
+            ok(""),
+            ok(WG_SHOW_HANDSHAKE),
+            Some((
+                1,
+                "sudo: >>> /etc/sudoers.d/vreckan-vpn:7 <<<: parse error".to_string(),
+            )),
+        ]);
+        let r = bring_up_tunnel_with_budgets(
+            &fake,
+            "cid-1",
+            "sess-1",
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+            None,
+        )
+        .await;
+        let e = r.unwrap_err();
+        assert!(e.contains("could not be verified"), "{e}");
+        assert!(e.contains("parse error"), "{e}");
+    }
+
+    #[test]
+    fn sudo_mod_consts_target_the_lsio_sideload() {
+        assert_eq!(SUDO_MOD_NAME, "vreckan-sudo");
+        assert_eq!(SUDO_MOD_PACKAGE_LIST, "sudo\n");
+        assert_eq!(SUDO_DROPIN_REL_PATH, "etc/sudoers.d/vreckan-vpn");
+        // The drop-in must re-state the group rule WITHOUT NOPASSWD and turn
+        // on usage logging (ANT-1648 V3 validated this exact shape live).
+        assert!(SUDO_DROPIN_CONTENT.contains("%sudo ALL=(ALL:ALL) ALL"));
+        assert!(SUDO_DROPIN_CONTENT.contains("logfile=/var/log/sudo-usage.log"));
+        assert!(!SUDO_DROPIN_CONTENT.contains("NOPASSWD"));
+    }
+
+    #[test]
+    fn write_sudo_mod_creates_0440_dropin_and_is_idempotent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_secrets_dir("sudo-mod");
+        let settings = settings_with_data_root(&dir);
+        let mod_dir = write_sudo_mod(&settings).unwrap();
+        let list = mod_dir.join("mod-repo-packages-to-install.list");
+        assert_eq!(
+            std::fs::read_to_string(&list).unwrap(),
+            SUDO_MOD_PACKAGE_LIST
+        );
+        let dropin = mod_dir.join(SUDO_DROPIN_REL_PATH);
+        assert_eq!(
+            std::fs::read_to_string(&dropin).unwrap(),
+            SUDO_DROPIN_CONTENT
+        );
+        let mode = std::fs::metadata(&dropin).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(
+            mode, 0o440,
+            "sudo ignores a sudoers file that is group/other writable"
+        );
+        // Second call is a no-op: same dir, content and mode unchanged.
+        assert_eq!(write_sudo_mod(&settings).unwrap(), mod_dir);
+        assert_eq!(
+            std::fs::read_to_string(&dropin).unwrap(),
+            SUDO_DROPIN_CONTENT
+        );
+        // A drifted (looser) mode from an older writer is corrected on rewrite.
+        std::fs::set_permissions(&dropin, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_sudo_mod(&settings).unwrap();
+        let mode = std::fs::metadata(&dropin).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o440);
+        assert_eq!(
+            std::fs::read_to_string(&dropin).unwrap(),
+            SUDO_DROPIN_CONTENT
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

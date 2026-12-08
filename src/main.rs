@@ -9,12 +9,12 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use tracing::info;
 
+use vreckan::settings::Settings;
+use vreckan::state::AppState;
 use vreckan::{
     acme_orchestrator, app, auth, catalog, db, e2ee, files, serve, session_shares, tls,
     user_manager,
 };
-use vreckan::settings::Settings;
-use vreckan::state::AppState;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -109,6 +109,14 @@ async fn main() -> anyhow::Result<()> {
     catalog::load_sessions(&state)
         .await
         .map_err(anyhow::Error::msg)?;
+    // (ANT-1648 1-A) Rebuild the host-side BYOVPN kill-switch ruleset from the
+    // loaded session map. Containers the daemon resurrects or kept across a
+    // daemon restart retain their IPs, so the rebuilt rules stay correct; a
+    // host reboot leaves the containers down and the table gone, and the
+    // rebuild writes inert rules the next launch/stop corrects. Best effort —
+    // a missing vreckan-fw-helper or a down daemon is logged, never fatal
+    // (every session event reconciles again).
+    vreckan_catalog::vpn_fw::reconcile_vpn_firewall_best_effort(&state, "boot").await;
     // Sweep ephemeral (cleanroom) sessions: a previous run that was hard-
     // killed (kill -9) left its containers running with the `no` restart
     // policy — the daemon resurrects them on restart, so this run reaps
@@ -149,7 +157,9 @@ async fn main() -> anyhow::Result<()> {
     // ACME renewal: started unconditionally; the job no-ops (sleeps) when ACME
     // is disabled or auto-renew is off. On a successful renewal it hot-reloads
     // the served cert in place. Mirrors the Python lifespan.
-    tokio::spawn(acme_orchestrator::background_acme_renewal_job(state.clone()));
+    tokio::spawn(acme_orchestrator::background_acme_renewal_job(
+        state.clone(),
+    ));
 
     // App auto-update: started unconditionally; each tick re-reads
     // `auto_update_apps` / `auto_update_interval_seconds` fresh (admin-editable,
@@ -208,9 +218,8 @@ async fn main() -> anyhow::Result<()> {
     // ANT-378). On shutdown we reap the ephemeral sessions' containers
     // best-effort; persistent app containers keep their `unless-stopped`
     // policy and come back when the server does.
-    let mut sigterm =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("register SIGTERM handler");
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("register SIGTERM handler");
     tokio::select! {
         res = serve => {
             res.map_err(anyhow::Error::msg)?;
@@ -230,7 +239,13 @@ async fn main() -> anyhow::Result<()> {
 /// Create the persistent data directories, mirroring `run_https`.
 fn ensure_data_dirs(settings: &Settings) {
     let work = PathBuf::from(&settings.data_root);
-    for sub in ["storage", "ssl", "autostart_cache", "app_stores_cache", "backups"] {
+    for sub in [
+        "storage",
+        "ssl",
+        "autostart_cache",
+        "app_stores_cache",
+        "backups",
+    ] {
         std::fs::create_dir_all(work.join(sub)).ok();
     }
     for sub in [

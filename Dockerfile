@@ -101,10 +101,18 @@ RUN groupadd --gid 1000 vreckan && \
     chown -R vreckan:vreckan /data /config && \
     apt-get update -y && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      libcap2-bin && \
+      libcap2-bin \
+      nftables && \
     setcap 'cap_net_bind_service=+ep' /app/vreckan && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
+# nftables provides /usr/sbin/nft, which the BYOVPN kill-switch (ANT-1648)
+# executes *inside* the vreckan-fw-helper sidecar (host network namespace +
+# NET_ADMIN — the only vantage point where a session container's forwarded
+# egress can be filtered). It ships in the server image so the sidecar shares
+# one image (no second build/scan track); the server process itself never
+# invokes nft — only the helper container (user: root in docker-compose.yml)
+# does.
 
 USER vreckan
 

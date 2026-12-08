@@ -29,7 +29,43 @@ services:
     environment:
       - VRECKAN_DATABASE_URL=${VRECKAN_DATABASE_URL:-postgres://${VRECKAN_DB_USER:-vreckan}:${VRECKAN_DB_PASS:-vreckan}@postgres:5432/${VRECKAN_DB_NAME:-vreckan}}
     depends_on:
-      postgres:
+  # BYOVPN kill-switch enforcement helper (ANT-1648): a long-running sidecar
+  # that owns the host nftables ruleset. The server `docker exec`s into this
+  # container to run `nft -f <ruleset file>`; `network_mode: host` + NET_ADMIN
+  # make those rules apply in the HOST network namespace — the only vantage
+  # point where a session container's forwarded egress can be filtered. It
+  # shares the server image (the runtime carries /usr/sbin/nft) and the data
+  # volume, so the atomically-written ruleset file sits at the same path on
+  # both sides; `sleep infinity` keeps it alive for exec.
+  #
+  # Availability is deliberately NOT coupled to the server: there is no
+  # depends_on here, and the server tolerates the helper being absent (the
+  # boot reconcile is best-effort; a VPN session launch fails closed and loud
+  # with a pointer to this service). On a fresh host the first plain
+  # `docker compose up` finds no image yet and this service fails to start —
+  # it comes up on the next `up` (restart: unless-stopped keeps it there).
+  vreckan-fw-helper:
+    image: ghcr.io/vreckan-project/vreckan:latest
+    container_name: vreckan-fw-helper
+    restart: unless-stopped
+    user: root
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+    entrypoint: ["sleep"]
+    command: ["infinity"]
+    volumes:
+      - ${VRECKAN_DATA_PATH:-./vreckan-data}:${VRECKAN_DATA_ROOT:-/data}
+    healthcheck:
+      # Proves the helper can talk to netfilter (exit 0 with an empty table
+      # list is the healthy "nothing managed yet" state).
+      test: ["CMD", "/usr/sbin/nft", "list", "tables"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  postgres:
         condition: service_healthy
       data-perms:
         condition: service_completed_successfully

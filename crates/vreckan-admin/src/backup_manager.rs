@@ -18,18 +18,18 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+use flate2::Compression;
 use serde_json::Value;
 use tar::{Archive, Builder};
 use tracing::{info, warn};
 
+use vreckan_auth::user_manager;
 use vreckan_catalog::catalog;
+use vreckan_core::state::AppState;
 use vreckan_files::files;
 use vreckan_sessions::session_shares;
-use vreckan_core::state::AppState;
-use vreckan_auth::user_manager;
 
 /// Must match the client-side chunk size (app/static/js/admin.js).
 const CHUNK_SIZE: usize = 2 * 1024 * 1024; // 2 MiB
@@ -57,7 +57,10 @@ impl std::fmt::Display for BackupError {
 /// `backup_YYYYMMDD_HHMMSS.tar.gz` or `backup_YYYYMMDD_HHMMSS_ud.tar.gz`, with
 /// an optional `_<n>` suffix to break same-second collisions.
 fn is_valid_backup_name(name: &str) -> bool {
-    let Some(stem) = name.strip_prefix("backup_").and_then(|s| s.strip_suffix(".tar.gz")) else {
+    let Some(stem) = name
+        .strip_prefix("backup_")
+        .and_then(|s| s.strip_suffix(".tar.gz"))
+    else {
         return false;
     };
     // stem is now like "YYYYMMDD_HHMMSS", "..._ud", "..._ud_1", or "..._1".
@@ -228,17 +231,17 @@ pub async fn create_backup(
     let result = (|| -> Result<(), BackupError> {
         let entries = collect_entries(settings, include_user_data);
         if entries.is_empty() {
-            return Err(BackupError("No configuration paths found to back up.".into()));
+            return Err(BackupError(
+                "No configuration paths found to back up.".into(),
+            ));
         }
         let file = std::fs::File::create(&path)
             .map_err(|e| BackupError(format!("Could not create backup file: {e}")))?;
         // The archive contains a configuration-database dump (password
         // hashes) and SSL material: owner read/write only, created by the
         // runtime (non-root) user.
-        let _ = std::fs::set_permissions(
-            &path,
-            std::os::unix::fs::PermissionsExt::from_mode(0o600),
-        );
+        let _ =
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600));
         let mut gz = GzEncoder::new(file, Compression::default());
         let mut builder = Builder::new(&mut gz);
         for (abs_path, arcname) in &entries {
@@ -266,9 +269,7 @@ pub async fn create_backup(
 
     result?;
     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    info!(
-        "Created backup {name} ({size} bytes, user_data={include_user_data})"
-    );
+    info!("Created backup {name} ({size} bytes, user_data={include_user_data})");
     apply_retention(settings);
     Ok(serde_json::json!({
         "name": name,
@@ -309,7 +310,10 @@ pub fn list_backups(settings: &vreckan_core::settings::Settings) -> Vec<Value> {
 
 /// Resolve a backup name to its on-disk path, validating it. Mirrors
 /// `_resolve_backup`.
-pub fn resolve_backup(settings: &vreckan_core::settings::Settings, name: &str) -> Result<PathBuf, BackupError> {
+pub fn resolve_backup(
+    settings: &vreckan_core::settings::Settings,
+    name: &str,
+) -> Result<PathBuf, BackupError> {
     if name.is_empty() || !is_valid_backup_name(name) {
         return Err(BackupError("Invalid backup name.".into()));
     }
@@ -403,7 +407,10 @@ pub fn get_backup_chunk(
 }
 
 /// Delete a backup archive. Mirrors `delete_backup`.
-pub fn delete_backup(settings: &vreckan_core::settings::Settings, name: &str) -> Result<(), BackupError> {
+pub fn delete_backup(
+    settings: &vreckan_core::settings::Settings,
+    name: &str,
+) -> Result<(), BackupError> {
     let path = resolve_backup(settings, name)?;
     std::fs::remove_file(&path).map_err(|e| BackupError(format!("Could not delete: {e}")))?;
     info!("Deleted backup {name}");
@@ -423,17 +430,23 @@ fn validate_archive<R: Read>(archive: &mut Archive<R>, root: &Path) -> Result<()
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .map_err(|e| BackupError(format!("Bad archive entry path: {e}")))?;
         if name.starts_with('/') {
-            return Err(BackupError(format!("Archive contains an absolute path: {name}")));
+            return Err(BackupError(format!(
+                "Archive contains an absolute path: {name}"
+            )));
         }
         let parts: Vec<&str> = name.split('/').collect();
         if parts.contains(&"..") {
-            return Err(BackupError(format!("Archive contains path traversal: {name}")));
+            return Err(BackupError(format!(
+                "Archive contains path traversal: {name}"
+            )));
         }
         let target = root.join(&name);
         if let Ok(canon) = target.canonicalize() {
             if let Ok(root_c) = root.canonicalize() {
                 if canon != root_c && !canon.starts_with(&root_c) {
-                    return Err(BackupError(format!("Archive path escapes the data root: {name}")));
+                    return Err(BackupError(format!(
+                        "Archive path escapes the data root: {name}"
+                    )));
                 }
             }
         }
@@ -483,13 +496,12 @@ async fn reload_state(state: &AppState) -> Result<(), BackupError> {
     let root = data_root(&state.settings);
     let dump_path = root.join(DB_DUMP_ARCNAME);
     if dump_path.exists() {
-        state.db
+        state
+            .db
             .restore(dump_path.to_str().unwrap_or(""))
             .await
             .map_err(|e| {
-                BackupError(format!(
-                    "could not restore the configuration database: {e}"
-                ))
+                BackupError(format!("could not restore the configuration database: {e}"))
             })?;
         info!("Backup restore: restored configuration database.");
         let _ = std::fs::remove_file(&dump_path);
@@ -498,39 +510,25 @@ async fn reload_state(state: &AppState) -> Result<(), BackupError> {
     // reload is needed for them.
     user_manager::load_users_and_groups(&state.db, &state.settings)
         .await
-        .map_err(|e| {
-            BackupError(format!(
-                "could not reload users/groups after restore: {e}"
-            ))
-        })?;
-    catalog::load_installed_apps(state)
-        .await
-        .map_err(|e| {
-            BackupError(format!(
-                "could not reload installed apps after restore: {e}"
-            ))
-        })?;
+        .map_err(|e| BackupError(format!("could not reload users/groups after restore: {e}")))?;
+    catalog::load_installed_apps(state).await.map_err(|e| {
+        BackupError(format!(
+            "could not reload installed apps after restore: {e}"
+        ))
+    })?;
     // The original reload skipped the app stores as well — a full-replace
     // store left stale here would be wiped by the next store edit (audit
     // finding 2), so it gets the same fallible reload.
     catalog::load_app_stores(state)
         .await
-        .map_err(|e| {
-            BackupError(format!(
-                "could not reload app stores after restore: {e}"
-            ))
-        })?;
+        .map_err(|e| BackupError(format!("could not reload app stores after restore: {e}")))?;
     // `load_app_templates` is a merge loader (built-ins from disk, user rows
     // from the DB) with per-key persistence — no full-replace wipe window —
     // so it stays best-effort.
     catalog::load_app_templates(state).await;
     files::load_public_shares(state)
         .await
-        .map_err(|e| {
-            BackupError(format!(
-                "could not reload public shares after restore: {e}"
-            ))
-        })?;
+        .map_err(|e| BackupError(format!("could not reload public shares after restore: {e}")))?;
     session_shares::load_session_shares(state)
         .await
         .map_err(|e| {
@@ -548,6 +546,12 @@ async fn reload_state(state: &AppState) -> Result<(), BackupError> {
                 "could not reconcile the session map after restore: {e}"
             ))
         })?;
+    // (ANT-1648 1-A) The restored session map may resurrect VPN sessions
+    // whose containers the daemon still runs — rebuild the host-side
+    // kill-switch ruleset around it. Best effort: a failure is logged and
+    // self-heals at the next launch/stop/boot event, which reconciles the
+    // full map anyway.
+    vreckan_catalog::vpn_fw::reconcile_vpn_firewall_best_effort(state, "backup restore").await;
     info!("Backup restore: reloaded in-memory configuration.");
     Ok(())
 }
@@ -573,7 +577,10 @@ pub async fn restore_from_bytes(state: &AppState, data: &[u8]) -> Result<Value, 
     }
     let backup_dir = get_backup_dir(&state.settings);
     clear_stale_restore_state(&state.settings);
-    let tmp = backup_dir.join(format!(".restore_tmp_{}.tar.gz", vreckan_core::shared::random_uuid()));
+    let tmp = backup_dir.join(format!(
+        ".restore_tmp_{}.tar.gz",
+        vreckan_core::shared::random_uuid()
+    ));
     std::fs::write(&tmp, data).map_err(|e| BackupError(format!("Could not write temp: {e}")))?;
     let result = (|| -> Result<Value, BackupError> {
         let root = data_root(&state.settings);
@@ -586,6 +593,9 @@ pub async fn restore_from_bytes(state: &AppState, data: &[u8]) -> Result<Value, 
     // database / in-memory reload did not complete — the endpoint reports
     // 400 + detail so the admin knows the restore is partial (audit finding 2).
     reload_state(state).await?;
-    info!("Restored configuration from uploaded archive ({} bytes)", data.len());
+    info!(
+        "Restored configuration from uploaded archive ({} bytes)",
+        data.len()
+    );
     Ok(value)
 }
