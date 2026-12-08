@@ -446,6 +446,9 @@ async function init() {
 
   // Self-service home-directory management (Feat 13)
   $("btn-manage-homedirs").addEventListener("click", () => openHomeDirsModal());
+  // Files-view empty-state CTA (ANT-1666): opens the same modal so a user with
+  // zero home directories can create one straight from the dead-end panel.
+  $("fm-create-homedir").addEventListener("click", () => openHomeDirsModal());
 
   // Launch modal for file-backed apps (Feat 12 — open file on launch)
   $("launch-cancel").addEventListener("click", () => {

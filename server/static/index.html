@@ -108,7 +108,7 @@
   <!-- ===== Files view ===== -->
   <section id="view-files" class="view" hidden>
     <div class="content">
-      <div class="fm-toolbar card">
+      <div id="fm-toolbar" class="fm-toolbar card">
         <label class="field">
           <span class="label" data-i18n="files.folder">Folder</span>
           <select id="fm-home"></select>
@@ -130,7 +130,16 @@
 
       <div id="fm-progress" class="fm-progress" hidden></div>
 
-      <div class="card">
+      <!-- Zero-home-dir empty state (ANT-1666): shown in place of the file
+           manager chrome when the user has no home directories, so the panel
+           guides them to create one instead of dead-ending on a blank table
+           (and Upload can no longer post to a null home dir). -->
+      <div id="fm-no-homedirs" class="card fm-empty-state" hidden>
+        <p class="empty-state" data-i18n="files.noHomeDirs">No home directories yet — create one to start managing files.</p>
+        <button id="fm-create-homedir" class="btn btn-primary" data-i18n="files.createHomeDir">Create home directory</button>
+      </div>
+
+      <div id="fm-list-card" class="card">
         <table class="fm-table" id="fm-table">
           <thead>
             <tr>
@@ -145,7 +154,7 @@
         <p id="fm-empty" class="empty-state" hidden data-i18n="files.empty">No files here.</p>
       </div>
 
-      <div class="fm-pager">
+      <div id="fm-pager" class="fm-pager">
         <button id="fm-prev" class="btn btn-ghost" disabled data-i18n="common.previous">Prev</button>
         <span id="fm-page-info" class="muted">Page 1</span>
         <button id="fm-next" class="btn btn-ghost" disabled data-i18n="common.next">Next</button>

@@ -39,6 +39,8 @@
     "size": "大小",
     "modified": "修改时间",
     "empty": "此处没有文件。",
+    "noHomeDirs": "还没有主目录 — 创建一个即可开始管理文件。",
+    "createHomeDir": "创建主目录",
     "activeShares": "活动共享",
     "folder": "文件夹",
     "pageInfo": "第 {page} 页，共 {totalPages} 页 · {total} 项",

@@ -39,6 +39,8 @@
     "size": "الحجم",
     "modified": "عُدّل",
     "empty": "لا توجد ملفات هنا.",
+    "noHomeDirs": "لا توجد مجلدات رئيسية بعد — أنشئ واحداً لبدء إدارة ملفاتك.",
+    "createHomeDir": "إنشاء مجلد رئيسي",
     "activeShares": "المشترَكات النشطة",
     "folder": "مجلد",
     "pageInfo": "الصفحة {page} من {totalPages} · {total} عنصر",
