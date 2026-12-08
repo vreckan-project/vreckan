@@ -279,6 +279,18 @@ the Gitea `vreckan/vreckan` mirror — feature branches go to GitHub only, and
     workflow (rename there + here to change it). The gate is a
     cost/automation filter, not a security boundary: transient
     membership-API errors fail open (CI runs).
+  - *compose-validate* (ANT-1654, advisory A5 / finding R1 from the PR #349
+    security re-review) — structural validation of the compose files:
+    `docker compose config` on `docker-compose.yml` +
+    `docker-compose-dev.yml`, with `.env` seeded from the tracked
+    `.env.example` (both files declare it as `env_file`, which `config`
+    validates). Runs on PRs whose diff touches the compose files,
+    `.env.example`, or `.github/workflows/`; the diff filter fails safe
+    (an unresolvable merge-ref shape runs the check anyway). The exit code
+    is the verdict. Advisory only — not a main-protection required status —
+    and it costs ~15 s of GitHub runner time (`config` renders; it never
+    builds or pulls). Motivation: R1 shipped a malformed `docker-compose.yml`
+    past every CI gate because no workflow parsed the file.
   - *bump-and-tag* — on push to `main`: reads `VERSION`; if tag
     `v<VERSION>` does not exist yet, mints a short-lived GitHub App
     installation token, creates and pushes the annotated tag, mirrors the
