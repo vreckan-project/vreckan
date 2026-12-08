@@ -835,7 +835,13 @@ is marked `launch_failed` with the tool's own error output rather than marked
 `ready` — the user sees the tunnel problem, not a silent direct-egress tunnel.
 That hold applies at launch/recreate time only; it is **not a kill-switch** — if
 the tunnel is torn down mid-session the container can egress directly (see the
-"No kill-switch" note in [BYOVPN.md](./BYOVPN.md)).
+"No kill-switch" note in [BYOVPN.md](./BYOVPN.md)). Two further egress/cleanup
+facts belong in the operator's threat model: there is a **pre-tunnel egress
+window** (the container serves nginx/selkies/app and egresses directly until
+`bring_up_tunnel` completes, and every boot re-runs the mod's apt install), and a
+failed VPN gate/recreate **stops the session's containers** rather than leaving
+them running against a dead tunnel — see the "Pre-tunnel egress window" and
+failed-launch cleanup notes in [BYOVPN.md](./BYOVPN.md).
 
 **Rotation & revocation.** Re-saving a key from the VPN panel overwrites the
 stored key file; sessions already running keep the config staged at their
