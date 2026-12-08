@@ -103,6 +103,9 @@ pub const SETTING_DEFINITIONS: &[SettingDef] = &[
     SettingDef { name: "acme_dns_provider_config", type_: "str", default: "", help: "JSON object with credentials for the selected DNS provider (e.g. {\"hosted_zone_id\":\"Z...\"} for route53, {\"api_token\":\"...\",\"domain\":\"example.com\"} for digitalocean)." },
     // --- BYOVPN (ANT-850) ---
     SettingDef { name: "byovpn_secrets_dir", type_: "str", default: "/data/secrets/byovpn", help: "Owner-only directory holding per-user BYOVPN WireGuard private keys (each written 0600, never in the DB or the API). Launch-time wg0.conf files generated for a session are staged here 0400 and mounted read-only into the container." },
+    // --- BYOVPN tunnel-lifetime monitoring (ANT-1645) ---
+    SettingDef { name: "vpn_tunnel_monitor_interval_seconds", type_: "int", default: "60", help: "How often the background job probes `wg show wg0` inside ready VPN sessions for handshake staleness (in seconds). Clamped to a 10-second floor; re-read every tick, so admin edits apply without a restart." },
+    SettingDef { name: "vpn_tunnel_stale_seconds", type_: "int", default: "180", help: "A VPN session's last WireGuard handshake is older than this many seconds before the session is flagged VPN-degraded (and bounded tunnel recovery starts). Clamped to a 30-second floor; must exceed the monitoring interval to be meaningful." },
 ];
 
 /// Parse a raw string into a setting value according to its declared type.
@@ -202,6 +205,9 @@ pub struct Settings {
     pub acme_dns_provider_config: String,
     /// Owner-only directory for per-user BYOVPN private keys (ANT-850).
     pub byovpn_secrets_dir: String,
+    /// Tunnel-lifetime monitor cadence + staleness threshold (ANT-1645).
+    pub vpn_tunnel_monitor_interval_seconds: i64,
+    pub vpn_tunnel_stale_seconds: i64,
 }
 
 /// The outcome of reading one key from the `app_settings` table, splitting the
@@ -336,6 +342,8 @@ impl Settings {
             acme_cloudflare_zone_id: get("acme_cloudflare_zone_id"),
             acme_dns_provider_config: get("acme_dns_provider_config"),
             byovpn_secrets_dir: get("byovpn_secrets_dir"),
+            vpn_tunnel_monitor_interval_seconds: get_int("vpn_tunnel_monitor_interval_seconds"),
+            vpn_tunnel_stale_seconds: get_int("vpn_tunnel_stale_seconds"),
         }
     }
 
@@ -417,6 +425,8 @@ impl Settings {
             "acme_cloudflare_zone_id" => self.acme_cloudflare_zone_id.clone(),
             "acme_dns_provider_config" => self.acme_dns_provider_config.clone(),
             "byovpn_secrets_dir" => self.byovpn_secrets_dir.clone(),
+            "vpn_tunnel_monitor_interval_seconds" => self.vpn_tunnel_monitor_interval_seconds.to_string(),
+            "vpn_tunnel_stale_seconds" => self.vpn_tunnel_stale_seconds.to_string(),
             "tls_http_redirect_enabled" => self.tls_http_redirect_enabled.to_string(),
             _ => return None,
         })
