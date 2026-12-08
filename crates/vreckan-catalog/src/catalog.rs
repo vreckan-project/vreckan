@@ -257,6 +257,7 @@ pub async fn save_installed_apps(state: &AppState) -> Result<(), sea_orm::DbErr>
         .fail_writes
         .load(std::sync::atomic::Ordering::Relaxed)
     {
+        let _ = txn.rollback().await;
         return Err(vreckan_core::db::Db::simulated_write_failure());
     }
     txn.commit().await?;
@@ -467,6 +468,7 @@ pub async fn save_app_stores(state: &AppState) -> Result<(), sea_orm::DbErr> {
         .fail_writes
         .load(std::sync::atomic::Ordering::Relaxed)
     {
+        let _ = txn.rollback().await;
         return Err(vreckan_core::db::Db::simulated_write_failure());
     }
     txn.commit().await?;

@@ -357,6 +357,7 @@ pub async fn save_sessions(state: &AppState) -> Result<(), sea_orm::DbErr> {
         crate::entities::session_record::Entity::insert(am).exec(&txn).await?;
     }
     if state.db.fail_writes.load(std::sync::atomic::Ordering::Relaxed) {
+        let _ = txn.rollback().await;
         return Err(crate::db::Db::simulated_write_failure());
     }
     txn.commit().await?;
