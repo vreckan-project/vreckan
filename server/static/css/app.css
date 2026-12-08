@@ -904,6 +904,16 @@ label.checkbox input {
 }
 
 /* ===== Modal ===== */
+/* Overflow containment (ANT-1665): a tall modal (e.g. the VPN settings form
+   on a 900px-tall viewport) used to overflow the fixed backdrop and clip —
+   with flex centering, the overflow past the top is unreachable even if the
+   backdrop could scroll. The card is therefore capped at the backdrop's
+   content box (`max-height:100%`) and scrolls inside itself; the backdrop
+   stays a scroll container as a safety net. Centering uses `margin:auto` on
+   the card instead of the backdrop's align/justify-content: auto margins
+   center like flex centering did, but collapse to 0 when the card overflows,
+   keeping the whole card reachable — do not "simplify" them back to
+   align-items:center without re-checking the tall-modal case. */
 .modal-backdrop {
   position: fixed;
   inset: 0;
@@ -911,8 +921,8 @@ label.checkbox input {
   -webkit-backdrop-filter: blur(6px);
   backdrop-filter: blur(6px);
   display: flex;
-  align-items: center;
-  justify-content: center;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   z-index: 50;
   padding: 20px;
 }
@@ -920,6 +930,10 @@ label.checkbox input {
 .modal {
   width: 100%;
   max-width: 400px;
+  margin: auto;
+  max-height: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -1084,13 +1098,6 @@ label.checkbox input {
    (same convention as the launch modal's footer). */
 .ss-new-link {
   margin-right: auto;
-}
-
-/* A long link list can outgrow the viewport; keep the whole modal on screen
-   and let its body scroll (the shared `.modal` has no height cap of its own). */
-#modal-session-share .modal {
-  max-height: calc(100vh - 40px);
-  overflow-y: auto;
 }
 
 /* "(N links)" badge on a session row — a quiet, clickable pill. */
