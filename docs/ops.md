@@ -279,6 +279,18 @@ the Gitea `vreckan/vreckan` mirror — feature branches go to GitHub only, and
     workflow (rename there + here to change it). The gate is a
     cost/automation filter, not a security boundary: transient
     membership-API errors fail open (CI runs).
+  - *compose-validate* (ANT-1654, advisory A5 / finding R1 from the PR #349
+    security re-review) — structural validation of the compose files:
+    `docker compose config` on `docker-compose.yml` +
+    `docker-compose-dev.yml`, with `.env` seeded from the tracked
+    `.env.example` (both files declare it as `env_file`, which `config`
+    validates). Runs on PRs whose diff touches the compose files,
+    `.env.example`, or `.github/workflows/`; the diff filter fails safe
+    (an unresolvable merge-ref shape runs the check anyway). The exit code
+    is the verdict. Advisory only — not a main-protection required status —
+    and it costs ~15 s of GitHub runner time (`config` renders; it never
+    builds or pulls). Motivation: R1 shipped a malformed `docker-compose.yml`
+    past every CI gate because no workflow parsed the file.
   - *bump-and-tag* — on push to `main`: reads `VERSION`; if tag
     `v<VERSION>` does not exist yet, mints a short-lived GitHub App
     installation token, creates and pushes the annotated tag, mirrors the
@@ -868,6 +880,31 @@ mod's apt install), and a failed VPN gate/recreate **stops the session's
 containers** rather than leaving them running against a dead tunnel — see the
 "Pre-tunnel egress window" and failed-launch cleanup notes in
 [BYOVPN.md](./BYOVPN.md).
+
+**Tunnel-lifetime monitoring (ANT-1645).** The server does not stop watching
+at bring-up: a background job probes `wg show wg0` inside every ready VPN
+session each tick (`vpn_tunnel_monitor_interval_seconds`, default 60 s,
+floor 10) and classifies the handshake age against
+`vpn_tunnel_stale_seconds` (default 180 s, floor 30; ~ the rekey cadence
+implied by `PersistentKeepalive = 25`, plus margin — worst-case detection
+≈ interval + threshold). Both settings are admin-editable and re-read every
+tick. On a stale handshake or a torn-down `wg0` the session is flagged
+`vpn_stale` with an operator-readable `vpn_stale_detail` — surfaced on
+`GET /api/sessions/{id}/status` and the session list (both keys omitted
+while the tunnel is healthy; the session stays `ready`, the flag is the
+degradation signal) — and bounded recovery starts: `wg-quick down`/`up`
+from the staged conf with a 15 s fresh-handshake poll, up to 2 consecutive
+attempts, then the session stays flagged until the tunnel heals on its own
+(probing continues) or the session is recreated (recreate clears the flags).
+What the operator sees on `docker compose logs -f vreckan-http` — one line
+per transition, never per tick: `WARN  [<session-id>] BYOVPN monitor: tunnel
+degraded — <reason>; recovery attempt 1/2 failed: <error>`, then `ERROR
+... tunnel recovery exhausted after 2 attempts — ...` when the budget is
+spent, and `INFO ... recovery re-established the handshake` / `... VPN
+degradation cleared` on recovery. This is detection + recovery, **not the
+enforcement**: the host-side ruleset (ANT-1648, above) is what drops a torn-
+down tunnel's traffic meanwhile (see the "Kill-switch" section in
+[BYOVPN.md](./BYOVPN.md)).
 
 **Rotation & revocation.** Re-saving a key from the VPN panel overwrites the
 stored key file; sessions already running keep the config staged at their

@@ -121,6 +121,18 @@ pub struct ActiveSessionInfo {
     pub launch_failed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub launch_error: Option<String>,
+    /// The session's WireGuard tunnel is stale or torn down (ANT-1645): the
+    /// app is still serving, but the BYOVPN promise is not — surfaced like
+    /// the other health flags (`ready`, `out_of_date`) so clients and
+    /// operators see the degradation instead of a silently-"ready" session.
+    #[serde(skip_serializing_if = "is_false")]
+    pub vpn_stale: bool,
+    /// The operator-facing degradation/recovery detail (ANT-1645). Gated
+    /// behind `reveal_context` like `launch_error` (F3/ANT-468): the text
+    /// carries `wg` output and endpoint state, which is the session owner's
+    /// information, not every viewer's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vpn_stale_detail: Option<String>,
     /// The session's owner (ANT-440): surfaced on other users' sessions so
     /// the list can show whose session it is.
     pub username: String,
@@ -2079,6 +2091,285 @@ pub async fn background_auto_update_job(state: AppState) {
         } // write guard dropped here — readers (e.g. the auto_update_status
           // endpoint) no longer block for the whole sleep (ANT-348)
         tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BYOVPN tunnel-lifetime monitor (ANT-1645)
+// ---------------------------------------------------------------------------
+
+/// How many consecutive `wg-quick down/up` recovery attempts a degraded
+/// tunnel gets before the monitor stops retrying and leaves the session
+/// flagged (ANT-1645). Probing continues every tick — only the *disruptive*
+/// recovery is bounded, so a peer that comes back on its own is still
+/// detected and cleared. The count persists on the session row, so a server
+/// restart does not reset the backoff.
+pub const VPN_RECOVERY_MAX_ATTEMPTS: u32 = 2;
+
+/// Defaults + floors for the monitor's two settings (ANT-1645). Both are
+/// admin-editable (`vpn_tunnel_monitor_interval_seconds`,
+/// `vpn_tunnel_stale_seconds`) and re-read fresh every tick; the floors keep
+/// a misconfigured 0/negative from spinning the exec loop or marking every
+/// tunnel permanently stale.
+const VPN_MONITOR_DEFAULT_INTERVAL_SECS: i64 = 60;
+const VPN_MONITOR_MIN_INTERVAL_SECS: i64 = 10;
+const VPN_STALE_DEFAULT_SECS: i64 = 180;
+const VPN_STALE_MIN_SECS: i64 = 30;
+
+/// The scheduled tunnel-lifetime monitor (ANT-1645): each tick probes `wg
+/// show wg0` inside every ready VPN session, flags stale/dead tunnels on the
+/// session row, runs bounded recovery, and emits the operator-facing
+/// degradation/recovery events (docs/ops.md §9). Both settings are re-read
+/// fresh every tick (DB-over-env-over-default), so admin edits apply without
+/// a restart. The first tick runs immediately at startup.
+pub async fn background_vpn_tunnel_monitor_job(state: AppState) {
+    loop {
+        let interval = state
+            .settings
+            .get_setting(&state.db, "vpn_tunnel_monitor_interval_seconds")
+            .await
+            .as_i64()
+            .unwrap_or(VPN_MONITOR_DEFAULT_INTERVAL_SECS)
+            .max(VPN_MONITOR_MIN_INTERVAL_SECS) as u64;
+        let threshold = state
+            .settings
+            .get_setting(&state.db, "vpn_tunnel_stale_seconds")
+            .await
+            .as_i64()
+            .unwrap_or(VPN_STALE_DEFAULT_SECS)
+            .max(VPN_STALE_MIN_SECS) as u64;
+        run_vpn_monitor_tick(&state, std::time::Duration::from_secs(threshold)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
+    }
+}
+
+/// What the monitor decided for one session this tick, before the (async)
+/// exec + persistence side runs. Pure so the decision table is asserted as
+/// state (ANT-914) without a Docker daemon.
+#[derive(Clone, Debug, PartialEq)]
+enum VpnMonitorPlan {
+    /// Nothing to do: healthy and unflagged, inconclusive probe, or a stale
+    /// tunnel whose bounded recovery is exhausted (it stays flagged and
+    /// logged — quiet, not silently ready).
+    Idle,
+    /// The tunnel is proven live again: clear any stale verdict.
+    Clear,
+    /// The tunnel is stale/dead and recovery attempts remain: run one
+    /// `wg-quick down/up` cycle. Carries the operator-facing reason.
+    Recover(String),
+}
+
+/// Decide one session's monitor action from its persisted flags and this
+/// tick's probe verdict (ANT-1645). The decision table:
+/// - `Inconclusive` → [`VpnMonitorPlan::Idle`]: a dead daemon must never
+///   mark a healthy tunnel dead (and never clear a real degradation).
+/// - `Healthy` + flagged → [`VpnMonitorPlan::Clear`]: the handshake is fresh
+///   again (recovery worked, or the peer came back on its own).
+/// - `Healthy` + unflagged → [`VpnMonitorPlan::Idle`]: nothing changed.
+/// - `Stale`/`Dead` + attempts remaining → [`VpnMonitorPlan::Recover`].
+/// - `Stale`/`Dead` + attempts exhausted → [`VpnMonitorPlan::Idle`]: the
+///   `error!` already fired when the budget ran out; re-flagging every tick
+///   would be log spam with no new information.
+fn vpn_monitor_plan(
+    was_stale: bool,
+    attempts: u32,
+    health: &crate::vpn::TunnelHealth,
+) -> VpnMonitorPlan {
+    use crate::vpn::TunnelHealth;
+    match health {
+        TunnelHealth::Inconclusive => VpnMonitorPlan::Idle,
+        TunnelHealth::Healthy => {
+            if was_stale {
+                VpnMonitorPlan::Clear
+            } else {
+                VpnMonitorPlan::Idle
+            }
+        }
+        TunnelHealth::Stale(reason) | TunnelHealth::Dead(reason) => {
+            if attempts >= VPN_RECOVERY_MAX_ATTEMPTS {
+                VpnMonitorPlan::Idle
+            } else {
+                VpnMonitorPlan::Recover(reason.clone())
+            }
+        }
+    }
+}
+
+/// The `vpn_stale_detail` text for a failed recovery attempt: the probe
+/// reason plus which attempt failed and why (ANT-1645).
+fn vpn_monitor_flag_detail(reason: &str, attempt: u32, error: &str) -> String {
+    format!(
+        "{reason}; recovery attempt {attempt}/{VPN_RECOVERY_MAX_ATTEMPTS} failed: {error}"
+    )
+}
+
+/// Extract the (app id, container id) of a session's VPN tunnel from its
+/// row, or `None` when the session is not a monitored candidate: it did not
+/// opt into the VPN, it is not ready yet (the launch-time tunnel gate owns
+/// bring-up until then), its primary app is unknown, or no container id is
+/// recorded. The container id comes from the per-app `container_registry`
+/// entry (the same shape the recreate path reads), falling back to the row's
+/// top-level `instance_id` for pre-registry rows.
+fn vpn_monitor_candidate(session: &Value) -> Option<(String, String)> {
+    if !session.get("use_vpn").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return None;
+    }
+    if !session.get("ready").and_then(|v| v.as_bool()).unwrap_or(true) {
+        return None;
+    }
+    let app_id = session
+        .get("provider_app_id")
+        .and_then(|v| v.as_str())?
+        .to_string();
+    let instance_id = session
+        .get("container_registry")
+        .and_then(|r| r.get(&app_id))
+        .and_then(|e| e.get("instance_id"))
+        .and_then(|v| v.as_str())
+        .or_else(|| session.get("instance_id").and_then(|v| v.as_str()))
+        .map(str::to_string)?;
+    Some((app_id, instance_id))
+}
+
+/// Read the persisted tunnel-monitor verdict off a session row (ANT-1645):
+/// `(vpn_stale, vpn_stale_detail)`. Pre-monitor rows carry neither key and
+/// read as healthy.
+fn vpn_stale_flags(session: &Value) -> (bool, Option<String>) {
+    let stale = session
+        .get("vpn_stale")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let detail = if stale {
+        session
+            .get("vpn_stale_detail")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    } else {
+        None
+    };
+    (stale, detail)
+}
+
+/// Persist a tunnel-monitor verdict onto a session row and flush the
+/// full-replace save (ANT-1645). Transitions are rare (a flag flips at
+/// detection/recovery/exhaustion, not per tick), so the save is the same one
+/// `mark_background_launch_failed` already pays. A failed save is logged, not
+/// fatal: the in-memory row still carries the verdict and the next session
+/// event retries the replace (audit finding 1's posture).
+async fn set_vpn_monitor_state(
+    state: &AppState,
+    session_id: &str,
+    stale: bool,
+    detail: Option<String>,
+    attempts: u32,
+) {
+    {
+        let mut sessions = state.sessions.write().await;
+        if let Some(s) = sessions.get_mut(session_id) {
+            s["vpn_stale"] = Value::Bool(stale);
+            s["vpn_stale_detail"] = match detail {
+                Some(d) => Value::String(d),
+                None => Value::Null,
+            };
+            s["vpn_recovery_attempts"] = Value::from(i64::from(attempts));
+        }
+    } // write guard dropped before the save (ANT-348)
+    if let Err(e) = save_sessions(state).await {
+        error!("[{session_id}] Failed to persist VPN tunnel monitor state: {e}");
+    }
+}
+
+/// One monitor tick (ANT-1645): snapshot the candidate VPN sessions under a
+/// read lock (no lock is held across the exec calls — ANT-348), then per
+/// session probe → decide → recover/flag → persist. The exec + persistence
+/// wiring is deliberately thin: the decision table lives in
+/// [`vpn_monitor_plan`] and the probe/recovery state machines in
+/// [`crate::vpn`], both unit-tested without a Docker daemon.
+async fn run_vpn_monitor_tick(state: &AppState, threshold: std::time::Duration) {
+    let candidates: Vec<(String, String, String, bool, u32)> = {
+        let sessions = state.sessions.read().await;
+        sessions
+            .iter()
+            .filter_map(|(sid, s)| {
+                let (app_id, instance_id) = vpn_monitor_candidate(s)?;
+                let stale = s
+                    .get("vpn_stale")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let attempts = s
+                    .get("vpn_recovery_attempts")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+                    .min(u32::MAX as u64) as u32;
+                Some((sid.clone(), app_id, instance_id, stale, attempts))
+            })
+            .collect()
+    };
+    if candidates.is_empty() {
+        return;
+    }
+    let installed = state.installed_apps.read().await.clone();
+    for (session_id, app_id, instance_id, was_stale, attempts) in candidates {
+        // The app must still be installed (an uninstall mid-session leaves
+        // nothing to probe); the provider is built from the same app config
+        // the launch path uses.
+        let Some(app) = installed.get(&app_id) else {
+            continue;
+        };
+        let Ok(provider) = DockerProvider::new(serde_json::to_value(app).unwrap_or_default())
+        else {
+            continue;
+        };
+        let health = crate::vpn::probe_tunnel_health(&provider, &instance_id, threshold).await;
+        match vpn_monitor_plan(was_stale, attempts, &health) {
+            VpnMonitorPlan::Idle => {
+                if let crate::vpn::TunnelHealth::Inconclusive = health {
+                    debug!(
+                        "[{session_id}] BYOVPN monitor: tunnel probe inconclusive (exec infra failure); skipping this tick"
+                    );
+                }
+            }
+            VpnMonitorPlan::Clear => {
+                info!(
+                    "[{session_id}] BYOVPN monitor: the WireGuard handshake is fresh again — VPN degradation cleared"
+                );
+                set_vpn_monitor_state(state, &session_id, false, None, 0).await;
+            }
+            VpnMonitorPlan::Recover(reason) => {
+                match crate::vpn::recover_tunnel(&provider, &instance_id).await {
+                    Ok(()) => {
+                        info!(
+                            "[{session_id}] BYOVPN monitor: tunnel was degraded ({reason}); recovery re-established the handshake"
+                        );
+                        set_vpn_monitor_state(state, &session_id, false, None, 0).await;
+                    }
+                    Err(e) => {
+                        let attempt = attempts + 1;
+                        let detail = vpn_monitor_flag_detail(&reason, attempt, &e);
+                        if attempt >= VPN_RECOVERY_MAX_ATTEMPTS {
+                            // Fail loud, exactly once: the budget is spent and
+                            // the session stays flagged (visible, not silently
+                            // ready) until the tunnel heals or the user recreates.
+                            error!(
+                                "[{session_id}] BYOVPN monitor: tunnel recovery exhausted after {VPN_RECOVERY_MAX_ATTEMPTS} attempts — {detail}"
+                            );
+                        } else if !was_stale {
+                            // Edge-triggered first detection: one warn per
+                            // degradation episode, never one per tick.
+                            warn!(
+                                "[{session_id}] BYOVPN monitor: tunnel degraded — {detail}"
+                            );
+                        } else {
+                            debug!(
+                                "[{session_id}] BYOVPN monitor: retrying tunnel recovery ({attempt}/{VPN_RECOVERY_MAX_ATTEMPTS}) — {detail}"
+                            );
+                        }
+                        set_vpn_monitor_state(state, &session_id, true, Some(detail), attempt)
+                            .await;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -4859,6 +5150,14 @@ pub async fn recreate_session(
                     s["ready"] = Value::Bool(true);
                     s["launch_failed"] = Value::Bool(false);
                     s["launch_error"] = Value::Null;
+                    // ANT-1645: the gate above re-verified the tunnel, so any
+                    // stale verdict from before the recreate is cleared (the
+                    // recovery backoff resets with it).
+                    if use_vpn_bg {
+                        s["vpn_stale"] = Value::Bool(false);
+                        s["vpn_stale_detail"] = Value::Null;
+                        s["vpn_recovery_attempts"] = Value::from(0i64);
+                    }
                 }
             }
             // (ANT-1648 1-A) Did this VPN recreate fail (readiness wait, VPN
@@ -5064,6 +5363,10 @@ async fn get_my_sessions(State(state): State<AppState>, headers: HeaderMap) -> R
         // them (the caller can open the app anyway, so the context is not
         // sensitive there).
         let reveal_context = is_mine || joinable;
+        // ANT-1645: the tunnel-health verdict (the flag is a public health
+        // signal; the detail text is the owner's diagnostic — gated below
+        // like `launch_error`).
+        let (vpn_stale, vpn_stale_detail) = vpn_stale_flags(s_data);
         user_sessions.push(ActiveSessionInfo {
             session_id: sid.clone(),
             app_id: app_id.to_string(),
@@ -5113,6 +5416,12 @@ async fn get_my_sessions(State(state): State<AppState>, headers: HeaderMap) -> R
                     .get("launch_error")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string())
+            } else {
+                None
+            },
+            vpn_stale,
+            vpn_stale_detail: if reveal_context {
+                vpn_stale_detail
             } else {
                 None
             },
@@ -5214,12 +5523,25 @@ async fn get_session_status(
     } else {
         None
     };
-    let value = serde_json::json!({
+    let mut value = serde_json::json!({
         "ready": ready,
         "detail": detail,
         "launch_failed": launch_failed,
         "launch_error": launch_error,
     });
+    // ANT-1645: surface the tunnel-monitor verdict. This endpoint is
+    // owner-only, so the detail needs no further gating; the keys are
+    // omitted entirely for healthy sessions — the same skip-if-clean shape
+    // the session list uses.
+    let (vpn_stale, vpn_stale_detail) = vpn_stale_flags(&session_data);
+    if vpn_stale {
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("vpn_stale".to_string(), Value::Bool(true));
+            if let Some(d) = vpn_stale_detail {
+                obj.insert("vpn_stale_detail".to_string(), Value::String(d));
+            }
+        }
+    }
     e2ee::encrypt_response(&state, &headers, StatusCode::OK, value).await
 }
 
@@ -5825,6 +6147,212 @@ mod tests {
                 .is_none(),
             "non-VPN sessions must not be gated"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // BYOVPN tunnel-lifetime monitor (ANT-1645)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn vpn_monitor_candidate_extracts_the_primary_container() {
+        let row = serde_json::json!({
+            "use_vpn": true,
+            "ready": true,
+            "provider_app_id": "app-firefox",
+            "instance_id": "top-level-cid",
+            "container_registry": { "app-firefox": { "instance_id": "registry-cid" } },
+        });
+        // The per-app registry entry is the container of record...
+        assert_eq!(
+            vpn_monitor_candidate(&row),
+            Some(("app-firefox".to_string(), "registry-cid".to_string()))
+        );
+        // ...and pre-registry rows fall back to the top-level instance id.
+        let legacy = serde_json::json!({
+            "use_vpn": true,
+            "ready": true,
+            "provider_app_id": "app-firefox",
+            "instance_id": "top-level-cid",
+        });
+        assert_eq!(
+            vpn_monitor_candidate(&legacy),
+            Some(("app-firefox".to_string(), "top-level-cid".to_string()))
+        );
+    }
+
+    #[test]
+    fn vpn_monitor_candidate_skips_non_candidates() {
+        let mut row = serde_json::json!({
+            "use_vpn": true,
+            "ready": true,
+            "provider_app_id": "app-firefox",
+            "instance_id": "cid",
+        });
+        // Not a VPN session.
+        row["use_vpn"] = serde_json::json!(false);
+        assert_eq!(vpn_monitor_candidate(&row), None);
+        row["use_vpn"] = serde_json::json!(true);
+        // Not ready yet: the launch-time tunnel gate owns bring-up.
+        row["ready"] = serde_json::json!(false);
+        assert_eq!(vpn_monitor_candidate(&row), None);
+        // A missing `ready` key reads as ready (pre-ANT-654 rows).
+        row.as_object_mut().unwrap().remove("ready");
+        assert!(vpn_monitor_candidate(&row).is_some());
+        // No primary app recorded.
+        row.as_object_mut().unwrap().remove("provider_app_id");
+        assert_eq!(vpn_monitor_candidate(&row), None);
+    }
+
+    #[test]
+    fn vpn_monitor_plan_covers_the_decision_table() {
+        use crate::vpn::TunnelHealth;
+        // Inconclusive never acts: a dead daemon must not mark a healthy
+        // tunnel dead, nor clear a real degradation.
+        assert_eq!(
+            vpn_monitor_plan(false, 0, &TunnelHealth::Inconclusive),
+            VpnMonitorPlan::Idle
+        );
+        assert_eq!(
+            vpn_monitor_plan(true, 1, &TunnelHealth::Inconclusive),
+            VpnMonitorPlan::Idle
+        );
+        // Healthy + flagged → clear; healthy + unflagged → idle.
+        assert_eq!(
+            vpn_monitor_plan(true, 1, &TunnelHealth::Healthy),
+            VpnMonitorPlan::Clear
+        );
+        assert_eq!(
+            vpn_monitor_plan(false, 0, &TunnelHealth::Healthy),
+            VpnMonitorPlan::Idle
+        );
+        // Stale/dead with attempts remaining → recover (reason carried).
+        assert_eq!(
+            vpn_monitor_plan(false, 0, &TunnelHealth::Stale("r".into())),
+            VpnMonitorPlan::Recover("r".to_string())
+        );
+        assert_eq!(
+            vpn_monitor_plan(true, 1, &TunnelHealth::Dead("d".into())),
+            VpnMonitorPlan::Recover("d".to_string())
+        );
+        // Exhausted budget → idle: the session stays flagged and the
+        // fail-loud `error!` already fired when the budget ran out.
+        assert_eq!(
+            vpn_monitor_plan(
+                true,
+                VPN_RECOVERY_MAX_ATTEMPTS,
+                &TunnelHealth::Stale("r".into())
+            ),
+            VpnMonitorPlan::Idle
+        );
+    }
+
+    #[test]
+    fn vpn_monitor_flag_detail_names_the_attempt_and_reason() {
+        let d = vpn_monitor_flag_detail(
+            "the last handshake was 4 minutes ago",
+            1,
+            "wg-quick up wg0 failed (exit 1)",
+        );
+        assert!(d.contains("the last handshake was 4 minutes ago"), "{d}");
+        assert!(d.contains("recovery attempt 1/2"), "{d}");
+        assert!(d.contains("wg-quick up wg0 failed (exit 1)"), "{d}");
+    }
+
+    #[test]
+    fn vpn_stale_flags_read_the_row_verdict() {
+        // Pre-monitor rows carry neither key.
+        let bare = serde_json::json!({ "ready": true });
+        assert_eq!(vpn_stale_flags(&bare), (false, None));
+        // A flagged row surfaces its detail.
+        let flagged = serde_json::json!({
+            "vpn_stale": true,
+            "vpn_stale_detail": "the last handshake was 4 minutes ago",
+        });
+        assert_eq!(
+            vpn_stale_flags(&flagged),
+            (true, Some("the last handshake was 4 minutes ago".to_string()))
+        );
+        // A detail without the flag is not surfaced (the flag is the gate).
+        let orphan = serde_json::json!({ "vpn_stale_detail": "stale text" });
+        assert_eq!(vpn_stale_flags(&orphan), (false, None));
+    }
+
+    fn session_info_stub(vpn_stale: bool, detail: Option<&str>) -> ActiveSessionInfo {
+        ActiveSessionInfo {
+            session_id: "sess-1".to_string(),
+            app_id: "app-1".to_string(),
+            app_name: "App".to_string(),
+            app_logo: "logo".to_string(),
+            created_at: 0.0,
+            session_url: None,
+            launch_context: None,
+            is_collaboration: false,
+            name: None,
+            out_of_date: false,
+            ready: true,
+            launch_failed: false,
+            launch_error: None,
+            vpn_stale,
+            vpn_stale_detail: detail.map(str::to_string),
+            username: "alice".to_string(),
+            is_mine: true,
+            joinable: true,
+            participants: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn active_session_info_omits_clean_vpn_state() {
+        // Healthy: neither key appears (the skip-if-clean shape the list
+        // already uses for `launch_failed`).
+        let v = serde_json::to_value(session_info_stub(false, None)).unwrap();
+        assert!(v.get("vpn_stale").is_none(), "{v}");
+        assert!(v.get("vpn_stale_detail").is_none(), "{v}");
+        // Degraded: both appear.
+        let v = serde_json::to_value(session_info_stub(true, Some("stale detail"))).unwrap();
+        assert_eq!(v["vpn_stale"], serde_json::json!(true));
+        assert_eq!(v["vpn_stale_detail"], serde_json::json!("stale detail"));
+        // Flagged without a detail: only the flag appears.
+        let v = serde_json::to_value(session_info_stub(true, None)).unwrap();
+        assert_eq!(v["vpn_stale"], serde_json::json!(true));
+        assert!(v.get("vpn_stale_detail").is_none(), "{v}");
+    }
+
+    #[tokio::test]
+    async fn set_vpn_monitor_state_persists_the_verdict() {
+        let (dir, state) = fresh_state("vpn-monitor-persist").await;
+        let sid = "sess-vpn-1";
+        state.sessions.write().await.insert(
+            sid.to_string(),
+            serde_json::json!({
+                "use_vpn": true,
+                "ready": true,
+                "provider_app_id": "app-1",
+                "instance_id": "cid-1",
+            }),
+        );
+        set_vpn_monitor_state(&state, sid, true, Some("stale detail".to_string()), 1).await;
+        // The in-memory row carries the verdict...
+        let row = state.sessions.read().await.get(sid).cloned().unwrap();
+        assert_eq!(row["vpn_stale"], serde_json::json!(true));
+        assert_eq!(row["vpn_stale_detail"], serde_json::json!("stale detail"));
+        assert_eq!(row["vpn_recovery_attempts"], Value::from(1i64));
+        // ...and the full-replace save persisted it: a fresh state over the
+        // same database restores the verdict (the restart-does-not-reset-the-
+        // backoff property).
+        let db2 = vreckan_core::db::connect(&format!(
+            "sqlite://{}?mode=rwc",
+            dir.join("vreckan.db").display()
+        ))
+        .await
+        .unwrap();
+        db2.init().await.unwrap();
+        let state2 = AppState::new(vreckan_core::settings::Settings::from_env(), db2);
+        load_sessions(&state2).await.unwrap();
+        let row2 = state2.sessions.read().await.get(sid).cloned().unwrap();
+        assert_eq!(row2["vpn_stale"], serde_json::json!(true));
+        assert_eq!(row2["vpn_recovery_attempts"], Value::from(1i64));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

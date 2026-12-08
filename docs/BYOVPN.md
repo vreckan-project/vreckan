@@ -138,6 +138,17 @@ the failure leaves a torn-down partial device rather than a clean "tool absent".
 Ship an app image that provides `ip`, `sysctl`, and `nft`/`iptables-restore`
 alongside the mod install.
 
+`wg-quick` is a shell script that shells out to tools the image must provide:
+`ip` (iproute2) for link/address/route setup, `sysctl` for the kernel forwarding
+toggles, and `nft` or `iptables-restore` when it applies firewall rules. The
+security pass (ANT-1604) validated this empirically: on an image without
+`sysctl`, `wg-quick up wg0` exits 127 ("command not found") and `wg-quick`'s exit
+trap tears the partially-created device back down — so a missing tool surfaces as
+a non-zero `wg-quick up` (the bring-up's step 2), not a missing `wg` binary, and
+the failure leaves a torn-down partial device rather than a clean "tool absent".
+Ship an app image that provides `ip`, `sysctl`, and `nft`/`iptables-restore`
+alongside the mod install.
+
 The `wg`/`wg-quick` commands run as **root** (`docker exec -u root`) rather than the
 app's `PUID` user: creating a net device and writing to the WireGuard kernel
 interface need root, and `NET_ADMIN` covers the capability side.
@@ -266,6 +277,65 @@ only operator-level access can bypass*:
    tunnel endpoint black-holes; it does not leak). Lifetime staleness
    alerting is tracked separately (ANT-1645).
 
+## Tunnel-lifetime monitoring
+
+The lifetime gap named above is closed on the detection side (ANT-1645; C2 of
+the 2026-11-09 VPN sidecar sign-off, ANT-1604 condition 4c). A background job
+(`background_vpn_tunnel_monitor_job`, crates/vreckan-catalog/src/catalog.rs)
+probes every **ready** VPN session for the lifetime of the session:
+
+- **Probe.** Each tick, for every session that opted into the VPN and is
+  `ready`, the server runs `docker exec -u root wg show wg0` through the same
+  exec seam the bring-up uses, and classifies the output against the staleness
+  threshold: a `latest handshake` newer than the threshold is **healthy**; a
+  handshake older than the threshold, a peer with no completed handshake, or
+  an unparseable age is **stale**; a non-zero exit (the device is gone — the
+  torn-down-tunnel case above) or no peer at all is **dead**; an exec-
+  infrastructure failure is **inconclusive** and skips that session for the
+  tick (a dead Docker daemon must not mark every tunnel dead).
+- **Surface.** A stale/dead verdict is persisted on the session row
+  (`vpn_stale`, `vpn_stale_detail`, `vpn_recovery_attempts`) and surfaced on
+  `GET /api/sessions/{id}/status` and the session list — both keys are omitted
+  while the tunnel is healthy. The session deliberately stays `ready`: the app
+  is still serving, and the flag degrades and marks instead of going silent.
+  The detail text (observed age vs threshold + the recovery outcome) is the
+  session owner's diagnostic; the flag itself is a public health signal.
+- **Recover.** The detecting tick immediately attempts an in-band
+  `wg-quick down wg0` (best effort — the device may be gone) →
+  `wg-quick up wg0` from the still-staged conf → a bounded 15 s poll for a
+  **fresh** handshake (the down/up pair destroys and recreates the device, so
+  any handshake the poll sees is post-recovery). Success clears the flags.
+  Failure retries on later ticks up to 2 consecutive attempts
+  (`VPN_RECOVERY_MAX_ATTEMPTS`; the count persists on the row, so a server
+  restart does not reset the backoff), after which the session stays flagged
+  with one loud `error!` until the tunnel heals on its own — probing
+  continues, only the disruptive recovery is bounded — or the user recreates
+  the session (the recreate success branch clears the flags; the recreate
+  gate itself re-verifies the tunnel fail-closed, untouched). Deliberately
+  **no container restart**: the tunnel is a userspace device inside the app
+  container, and a restart would drop the session's app state to fix a
+  network-layer problem.
+- **Alert.** Per the ops.md conventions (structured `tracing` events on
+  `docker compose logs -f vreckan-http`, proxy-failure-log-style suppression):
+  one edge-triggered `warn!` per degradation episode (healthy→stale, carrying
+  the `wg` output), one `error!` when the recovery budget is spent, one
+  `info!` on stale→healthy recovery. Never one line per tick — the
+  suppression state derives from the persisted flags.
+- **Tune.** `vpn_tunnel_monitor_interval_seconds` (default 60, floor 10) and
+  `vpn_tunnel_stale_seconds` (default 180, floor 30) — admin-editable, re-read
+  every tick, so edits apply without a restart. The 180 s default is ~ the
+  2-minute rekey cadence implied by `PersistentKeepalive = 25`, plus margin;
+  worst-case detection is ≈ interval + threshold (~4 min at defaults).
+
+What this is **not**: a kill-switch, and not instant. Enforcement is
+separate: the host-side ruleset above (ANT-1648) is what drops a torn-down
+tunnel's traffic in the window before this monitor detects and recovers it.
+An unreachable peer reads as stale (its handshake age grows) — flagged and
+bounded-recovered like any other degradation, even though its traffic
+black-holes rather than leaks; and a split-tunnel profile's covered-prefix
+gaps follow the AllowedIPs scoping above — dropped at the host while the
+ruleset is applied, direct by design when it is disabled.
+
 ## Image-dependency note (validated)
 
 The `wireguard-tools` install is **image-dependent**: it relies on the LSIO-style
@@ -289,7 +359,9 @@ API). This resolves the earlier parser gap.
 - Operator reference (where keys live, launch delivery, rotation/revocation,
   visibility contract): [ops.md §9 — BYOVPN](./ops.md).
 - Tracking: parent follow-up ANT-1537 (non-blocking); in-container bring-up —
-  mod + `NET_ADMIN` + `wg-quick` + handshake verification — ANT-1598.
+  mod + `NET_ADMIN` + `wg-quick` + handshake verification — ANT-1598;
+  tunnel-lifetime monitoring (staleness detection + bounded recovery +
+  alerting) — ANT-1645 (C2 of the 2026-11-09 sidecar sign-off).
 - Enforcement hardening (host egress allowlist, sudo revocation + probe, DNS
   resolver, fail-closed posture checks): ANT-1648 — the kill-switch section
   above is its specification.
