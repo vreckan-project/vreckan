@@ -39,6 +39,8 @@
     "size": "Größe",
     "modified": "Geändert",
     "empty": "Keine Dateien hier.",
+    "noHomeDirs": "Noch keine Home-Verzeichnisse — erstellen Sie eines, um mit der Dateiverwaltung zu beginnen.",
+    "createHomeDir": "Home-Verzeichnis erstellen",
     "activeShares": "Aktive Freigaben",
     "folder": "Ordner",
     "pageInfo": "Seite {page} von {totalPages} · {total} Elemente",

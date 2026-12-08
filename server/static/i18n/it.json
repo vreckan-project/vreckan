@@ -39,6 +39,8 @@
     "size": "Dimensione",
     "modified": "Modificato",
     "empty": "Nessun file qui.",
+    "noHomeDirs": "Ancora nessuna directory home — creane una per iniziare a gestire i tuoi file.",
+    "createHomeDir": "Crea directory home",
     "activeShares": "Condivisioni attive",
     "folder": "Cartella",
     "pageInfo": "Pagina {page} di {totalPages} · {total} elementi",

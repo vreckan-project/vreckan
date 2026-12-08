@@ -39,6 +39,8 @@
     "size": "Laki",
     "modified": "Binago",
     "empty": "Walang file dito.",
+    "noHomeDirs": "Wala pang home directory — gumawa ng isa para magsimulang pamahalaan ang iyong mga file.",
+    "createHomeDir": "Gumawa ng home directory",
     "activeShares": "Mga aktibong share",
     "folder": "Folder",
     "pageInfo": "Pahina {page} ng {totalPages} · {total} items",

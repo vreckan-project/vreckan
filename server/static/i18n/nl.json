@@ -39,6 +39,8 @@
     "size": "Grootte",
     "modified": "Gewijzigd",
     "empty": "Geen bestanden hier.",
+    "noHomeDirs": "Nog geen home directories — maak er een om uw bestanden te beheren.",
+    "createHomeDir": "Home directory aanmaken",
     "activeShares": "Actieve delen",
     "folder": "Map",
     "pageInfo": "Pagina {page} van {totalPages} · {total} items",

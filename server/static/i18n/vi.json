@@ -39,6 +39,8 @@
     "size": "Kích thước",
     "modified": "Đã sửa",
     "empty": "Không có tệp ở đây.",
+    "noHomeDirs": "Chưa có thư mục home nào — hãy tạo một thư mục để bắt đầu quản lý tệp của bạn.",
+    "createHomeDir": "Tạo thư mục home",
     "activeShares": "Chia sẻ đang hoạt động",
     "folder": "Thư mục",
     "pageInfo": "Trang {page} của {totalPages} · {total} mục",

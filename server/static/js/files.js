@@ -68,6 +68,7 @@ export async function loadHomedirs(force = false) {
     state.home = null;
   }
   homedirsLoaded = true;
+  renderHomeDirState();
   await loadFiles();
 }
 
@@ -211,6 +212,64 @@ function updateSelectionButtons() {
   $("fm-share").disabled = n !== 1;
   $("fm-open-in-app").disabled = n !== 1;
   $("fm-delete").disabled = n < 1;
+}
+
+// Files controls that require a selected home directory. With zero home dirs we
+// disable all of them so no action can fire against a null home (e.g. Upload
+// posting to /api/files/upload_to_dir/null -> 403). The selection-dependent
+// buttons (download/share/open-in-app/delete) and the pager are restored by
+// updateSelectionButtons()/renderPager() when controls are re-enabled.
+const FILES_CONTROL_IDS = [
+  "fm-home",
+  "fm-up",
+  "fm-refresh",
+  "fm-new-folder",
+  "fm-upload",
+  "fm-download",
+  "fm-share",
+  "fm-open-in-app",
+  "fm-delete",
+  "fm-shares-btn",
+  "fm-select-all",
+  "fm-prev",
+  "fm-next",
+];
+
+function setFilesControlsEnabled(enabled) {
+  for (const id of FILES_CONTROL_IDS) {
+    const el = $(id);
+    if (el) el.disabled = !enabled;
+  }
+  if (enabled) {
+    updateSelectionButtons();
+    renderPager();
+  }
+}
+
+// Toggle between the normal file manager and the zero-home-dir empty state:
+// hide the toolbar/list/pager and show #fm-no-homedirs (guidance + create CTA)
+// when there are no home directories, restore everything otherwise. Driven from
+// loadHomedirs() so every transition (initial load, create, delete, "Manage")
+// re-renders the correct state.
+function renderHomeDirState() {
+  const hasHome = homeDirs.length > 0;
+  const toolbar = $("fm-toolbar");
+  const listCard = $("fm-list-card");
+  const pager = $("fm-pager");
+  const sharesPanel = $("fm-shares-panel");
+  const emptyState = $("fm-no-homedirs");
+  if (toolbar) toolbar.hidden = !hasHome;
+  if (listCard) listCard.hidden = !hasHome;
+  if (pager) pager.hidden = !hasHome;
+  if (sharesPanel && !hasHome) sharesPanel.hidden = true;
+  if (emptyState) emptyState.hidden = hasHome;
+  setFilesControlsEnabled(hasHome);
+  if (!hasHome) {
+    state.items = [];
+    state.total = 0;
+    state.page = 1;
+    state.selected.clear();
+  }
 }
 
 async function loadFiles() {

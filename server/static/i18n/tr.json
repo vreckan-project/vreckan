@@ -39,6 +39,8 @@
     "size": "Boyut",
     "modified": "Değiştirildi",
     "empty": "Burada dosya yok.",
+    "noHomeDirs": "Henüz ev dizini yok — dosyalarınızı yönetmeye başlamak için bir tane oluşturun.",
+    "createHomeDir": "Ev dizini oluştur",
     "activeShares": "Aktif paylaşımlar",
     "folder": "Klasör",
     "pageInfo": "Sayfa {page} / {totalPages} · {total} öğe",

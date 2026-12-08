@@ -39,6 +39,8 @@
     "size": "크기",
     "modified": "수정됨",
     "empty": "파일이 없습니다.",
+    "noHomeDirs": "아직 홈 디렉터리가 없습니다 — 파일 관리를 시작하려면 하나 만드세요.",
+    "createHomeDir": "홈 디렉터리 만들기",
     "activeShares": "활성 공유",
     "folder": "폴더",
     "pageInfo": "페이지 {page} / {totalPages} · {total}개",

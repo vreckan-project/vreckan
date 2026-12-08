@@ -39,6 +39,8 @@
     "size": "Størrelse",
     "modified": "ændret",
     "empty": "Ingen filer her.",
+    "noHomeDirs": "Ingen hjemmemapper endnu — opret en for at begynde at administrere dine filer.",
+    "createHomeDir": "Opret hjemmemappe",
     "activeShares": "Aktive delinger",
     "folder": "Mappe",
     "pageInfo": "Side {page} af {totalPages} · {total} elementer",
