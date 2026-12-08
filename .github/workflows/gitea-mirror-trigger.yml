@@ -1,9 +1,10 @@
 # Gitea Mirror + Trigger — the GitHub-side "vLLM pattern" leg.
 #
-# One workflow, three jobs. The two pipeline jobs (mirror-and-trigger,
+# One workflow, five jobs. The two pipeline jobs (mirror-and-trigger,
 # bump-and-tag) stay independent, so a push to main shows a SINGLE run
 # (not two) while keeping the two concerns clearly separated; the third job
-# pair is the CI gate (ANT-1053, board-approved 2026-11-10):
+# pair is the CI gate (ANT-1053, board-approved 2026-11-10), and the fifth
+# job is the advisory compose-structure check (ANT-1654):
 #
 #   pr-gate  (pull_request only) — decides whether a PR runs the pipeline:
 #     org members run CI; non-members skip it UNLESS an org member has
@@ -24,6 +25,27 @@
 #   manual re-run). The tag string is the ALLOW_CI_TAG constant below —
 #   renaming the command is a one-line change there (docs/ops.md §3.3
 #   mirrors this documentation).
+#
+#   compose-validate  (pull_request, not `closed`) — structural validation
+#     of the compose files (ANT-1654, advisory A5 / finding R1 follow-up
+#     from the PR #349 security re-review): `docker compose config` on
+#     docker-compose.yml + docker-compose-dev.yml, with `.env` seeded from
+#     the tracked .env.example (both files declare `env_file: .env`, which
+#     `config` validates). Gated to PRs whose diff touches the compose
+#     files, .env.example, or .github/workflows/ — a PR that edits the
+#     check's own hosting workflow re-runs it. The diff filter FAILS SAFE:
+#     an unresolvable merge-ref shape runs the check anyway, because a
+#     missed compose change is the R1 bug and an extra check run costs
+#     seconds. R1 shipped a malformed docker-compose.yml (a service block
+#     mis-indented inside depends_on, orphaning the service body keys into
+#     a duplicate top-level postgres:) past every CI gate because no
+#     workflow parsed the file — here the exit code IS the verdict.
+#     Advisory only: not one of the main-protection required statuses, so a
+#     red X signals the reviewer without blocking the merge machine. Costs
+#     ~15 s of GitHub runner time (config renders the resolved file; it
+#     never builds or pulls images); docker compose v2 is preinstalled on
+#     the runners. The /allow-ci comment path does not re-run this job —
+#     same cost-filter philosophy as the gate.
 #
 #   mirror-and-trigger  (push to main + gated pull_request + gated issue_comment)
 #     1. Mirrors the current branch to the Gitea mirror repo (vreckan/vreckan).
@@ -437,6 +459,104 @@ jobs:
               echo "pr_head_sha=${HEAD_SHA}" >> "$GITHUB_OUTPUT"
               ;;
           esac
+
+  compose-validate:
+    # Structural validation of the compose files (ANT-1654 — advisory A5 /
+    # finding R1 follow-up from the PR #349 security re-review). `docker
+    # compose config` resolves the compose files to their canonical form and
+    # exits non-zero on any structural error — the exit code IS the verdict.
+    # R1 shipped a malformed docker-compose.yml (the vreckan-fw-helper block
+    # inserted at the wrong indent inside vreckan-http's depends_on list,
+    # orphaning the service body keys and creating a duplicate top-level
+    # postgres: key) and every CI gate passed anyway, because no workflow
+    # parsed the file — a structural regression is invisible until deploy
+    # time.
+    #
+    # Placement (per the issue): a standalone job HERE, not a step in
+    # pr-gate (which stays checkout-free and merge-critical) and not in the
+    # Gitea Test pipeline (a 30-60 min dispatch — this fails fast in ~15 s
+    # on the GitHub runner, where docker compose v2 is preinstalled).
+    # Advisory: not one of the main-protection required statuses, so a red
+    # X here signals the reviewer without blocking the merge machine.
+    #
+    # Scope: pull_request events only (skipped on `closed` — a merging PR
+    # gains nothing from a re-check), and only when the PR's diff touches
+    # the compose files, .env.example (the interpolation seed), or
+    # .github/workflows/ (an edit to the check's own hosting workflow
+    # re-runs the check — self-validation). The filter fails safe: an
+    # unresolvable merge-ref shape runs the check anyway.
+    if: github.event_name == 'pull_request' && github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Depth 2 on the PR merge ref: the merge commit plus its two
+          # parents (base tip, head tip) — everything the path filter's diff
+          # needs, without a full-history clone.
+          fetch-depth: 2
+
+      - name: Detect compose-relevant changes
+        id: filter
+        run: |
+          set -uo pipefail
+          WATCH=(docker-compose.yml docker-compose-dev.yml .env.example .github/workflows/)
+          # On a pull_request checkout HEAD is the merge ref: HEAD^1 = the
+          # base tip, HEAD^2 = the PR head. Two-dot diff base..head: it is
+          # OVER-inclusive when main has advanced past the branch point (a
+          # watched-path change that landed on main after the branch shows
+          # up as "changed" — an extra check run, the safe direction); the
+          # dangerous direction is a MISSED compose change, which the
+          # failsafe below also covers.
+          if BASE_SHA="$(git rev-parse --verify --quiet 'HEAD^1')" \
+             && HEAD_SHA="$(git rev-parse --verify --quiet 'HEAD^2')" \
+             && [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
+            CHANGED="$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" -- "${WATCH[@]}")"
+            if [ -z "$CHANGED" ]; then
+              echo "relevant=false" >> "$GITHUB_OUTPUT"
+              echo "No compose-relevant changes (watched: ${WATCH[*]}) — skipping compose validation"
+              exit 0
+            fi
+            echo "relevant=true" >> "$GITHUB_OUTPUT"
+            echo "Compose-relevant changes in this PR:"
+            printf '%s\n' "$CHANGED" | sed 's/^/  /'
+          else
+            # Conflicted PR (no merge ref), single-parent checkout, shallow
+            # oddity: run the check anyway — the filter is an optimization,
+            # never a skip path of last resort.
+            echo "relevant=true" >> "$GITHUB_OUTPUT"
+            echo "WARN: merge-ref parents not resolvable — running the compose check anyway (fail safe)" >&2
+          fi
+
+      - name: Validate compose structure (docker compose config)
+        if: steps.filter.outputs.relevant == 'true'
+        run: |
+          set -euo pipefail
+          # docker-compose.yml is the deploy artifact — its absence is a
+          # structural failure, not a skip. docker-compose-dev.yml (the
+          # dev-stack twin, byte-identical today) is validated when present.
+          if [ ! -f docker-compose.yml ]; then
+            echo "ERROR: docker-compose.yml is missing — the deploy artifact must exist" >&2
+            exit 1
+          fi
+          # The compose files declare `env_file: .env`, and `docker compose
+          # config` validates that file's existence — seed it from the
+          # tracked example per the repo convention (.env.example header:
+          # "Copy to .env and edit"). Every ${VRECKAN_*} interpolation in
+          # both files carries a `:-` default, so the example's values are
+          # representative, not load-bearing. .env is gitignored, so the
+          # copy never lands in the tree.
+          if [ ! -f .env ] && [ -f .env.example ]; then
+            cp .env.example .env
+          fi
+          for f in docker-compose.yml docker-compose-dev.yml; do
+            [ -f "$f" ] || continue
+            echo "=== docker compose -f $f config ==="
+            docker compose -f "$f" config --quiet
+            echo "$f: structure OK"
+          done
 
   mirror-and-trigger:
     # Gated (ANT-1053): PRs run only when pr-gate said so (member, or a
