@@ -846,7 +846,8 @@ unreachable endpoint, or a non-LSIO image without the mod sideload) the session
 is marked `launch_failed` with the tool's own error output rather than marked
 `ready` — the user sees the tunnel problem, not a silent direct-egress tunnel.
 That hold applies at launch/recreate time only; it is **not a kill-switch** — if
-the tunnel is torn down mid-session the container can egress directly (see the
+the tunnel is torn down mid-session the container can egress directly until the
+tunnel-lifetime monitor (ANT-1645, below) detects and recovers it (see the
 "No kill-switch" note in [BYOVPN.md](./BYOVPN.md)). Two further egress/cleanup
 facts belong in the operator's threat model: there is a **pre-tunnel egress
 window** (the container serves nginx/selkies/app and egresses directly until
@@ -854,6 +855,30 @@ window** (the container serves nginx/selkies/app and egresses directly until
 failed VPN gate/recreate **stops the session's containers** rather than leaving
 them running against a dead tunnel — see the "Pre-tunnel egress window" and
 failed-launch cleanup notes in [BYOVPN.md](./BYOVPN.md).
+
+**Tunnel-lifetime monitoring (ANT-1645).** The server does not stop watching
+at bring-up: a background job probes `wg show wg0` inside every ready VPN
+session each tick (`vpn_tunnel_monitor_interval_seconds`, default 60 s,
+floor 10) and classifies the handshake age against
+`vpn_tunnel_stale_seconds` (default 180 s, floor 30; ~ the rekey cadence
+implied by `PersistentKeepalive = 25`, plus margin — worst-case detection
+≈ interval + threshold). Both settings are admin-editable and re-read every
+tick. On a stale handshake or a torn-down `wg0` the session is flagged
+`vpn_stale` with an operator-readable `vpn_stale_detail` — surfaced on
+`GET /api/sessions/{id}/status` and the session list (both keys omitted
+while the tunnel is healthy; the session stays `ready`, the flag is the
+degradation signal) — and bounded recovery starts: `wg-quick down`/`up`
+from the staged conf with a 15 s fresh-handshake poll, up to 2 consecutive
+attempts, then the session stays flagged until the tunnel heals on its own
+(probing continues) or the session is recreated (recreate clears the flags).
+What the operator sees on `docker compose logs -f vreckan-http` — one line
+per transition, never per tick: `WARN  [<session-id>] BYOVPN monitor: tunnel
+degraded — <reason>; recovery attempt 1/2 failed: <error>`, then `ERROR
+... tunnel recovery exhausted after 2 attempts — ...` when the budget is
+spent, and `INFO ... recovery re-established the handshake` / `... VPN
+degradation cleared` on recovery. This is detection + recovery, **not a
+kill-switch**: between a teardown and detection the container still egresses
+directly (see the "No kill-switch" note in [BYOVPN.md](./BYOVPN.md)).
 
 **Rotation & revocation.** Re-saving a key from the VPN panel overwrites the
 stored key file; sessions already running keep the config staged at their

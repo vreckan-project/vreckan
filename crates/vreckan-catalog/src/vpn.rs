@@ -662,6 +662,244 @@ async fn bring_up_tunnel_with_budgets<P: ContainerExec>(
 }
 
 // ---------------------------------------------------------------------------
+// Tunnel-lifetime monitoring (ANT-1645)
+// ---------------------------------------------------------------------------
+
+/// The verdict of one `wg show wg0` probe against the staleness threshold
+/// (ANT-1645). The session-lifetime monitor classifies every ready VPN
+/// session's tunnel with this; the bring-up path above stays fail-closed on
+/// its own (it requires a verified handshake before `ready` — this only
+/// watches what happens afterwards).
+#[derive(Clone, Debug, PartialEq)]
+pub enum TunnelHealth {
+    /// The last handshake completed within the threshold: the tunnel is
+    /// proven live.
+    Healthy,
+    /// The device is up but the handshake is older than the threshold, or its
+    /// age is unparseable, or the peer has no completed handshake at all: the
+    /// tunnel is configured but not proven live. Carries the operator-facing
+    /// reason, which becomes the session's `vpn_stale_detail`.
+    Stale(String),
+    /// The device is gone or has no peer configured: container traffic would
+    /// egress directly, breaking the BYOVPN promise. Carries the reason.
+    Dead(String),
+    /// The exec infrastructure itself failed (daemon error, no output
+    /// stream): inconclusive. The monitor skips the session for this tick
+    /// rather than marking a healthy tunnel dead on a dead daemon.
+    Inconclusive,
+}
+
+/// Parse a WireGuard handshake age as `wg show` prints it into a [`Duration`].
+///
+/// wireguard-tools renders the age with `print_time_diff`: `3 seconds ago`,
+/// `1 minute, 23 seconds ago`, `2 hours, 13 minutes ago`, `1 day, 3 hours
+/// ago` (singular/plural per quantity, comma+space separated). The parser
+/// sums every `<integer> <unit>` pair it finds and tolerates the exact
+/// separator layout; `None` means no recognizable unit appeared, which the
+/// classifier reads as "unparseable" — deliberately treated as stale, never
+/// as healthy (fail-visible, ANT-1598's posture).
+pub fn parse_handshake_age(text: &str) -> Option<Duration> {
+    let bytes = text.as_bytes();
+    let mut total: u64 = 0;
+    let mut found = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        let Ok(num) = text[num_start..i].parse::<u64>() else {
+            return None;
+        };
+        // Skip the separator between the quantity and its unit.
+        let mut j = i;
+        while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b',') {
+            j += 1;
+        }
+        let word_start = j;
+        while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+            j += 1;
+        }
+        let word = &text[word_start..j].to_ascii_lowercase();
+        let unit_secs: u64 = if word.starts_with("second") {
+            1
+        } else if word.starts_with("minute") {
+            60
+        } else if word.starts_with("hour") {
+            3600
+        } else if word.starts_with("day") {
+            86400
+        } else {
+            // A digit run not followed by a known unit: not a handshake-age
+            // component, so the whole text is unparseable.
+            return None;
+        };
+        total = total.saturating_add(num.saturating_mul(unit_secs));
+        found = true;
+        i = j;
+    }
+    if found {
+        Some(Duration::from_secs(total))
+    } else {
+        None
+    }
+}
+
+/// Classify one `wg show wg0` exec result (mirroring [`DockerProvider::
+/// container_exec`]: `Some((exit_code, output))`, or `None` when the exec
+/// infrastructure itself failed) against the staleness `threshold`.
+///
+/// The observable outcomes map onto the BYOVPN promise:
+/// - exit 0 + a `latest handshake` line within the threshold →
+///   [`TunnelHealth::Healthy`];
+/// - exit 0 + a peer but a handshake older than the threshold, no handshake
+///   line at all, or an unparseable age → [`TunnelHealth::Stale`]: the
+///   device is configured but not proven live;
+/// - non-zero exit (the device is gone: `rtlink error: No such device`) or
+///   exit 0 with no peer at all → [`TunnelHealth::Dead`]: traffic would
+///   egress directly.
+pub fn classify_wg_show(exec: Option<(i64, String)>, threshold: Duration) -> TunnelHealth {
+    let Some((code, out)) = exec else {
+        return TunnelHealth::Inconclusive;
+    };
+    if code != 0 {
+        return TunnelHealth::Dead(format!("wg show wg0 exited {code}: {}", out.trim()));
+    }
+    let Some(line) = out.lines().find(|l| l.trim_start().starts_with("latest handshake:"))
+    else {
+        // No handshake line: a peer that never handshaken (post-bring-up that
+        // means the device state was reset) is stale; no peer at all is dead.
+        return if out.contains("peer:") {
+            TunnelHealth::Stale("the peer has no completed handshake".to_string())
+        } else {
+            TunnelHealth::Dead("wg0 has no peer configured".to_string())
+        };
+    };
+    let age_text = line
+        .trim_start()
+        .strip_prefix("latest handshake:")
+        .unwrap_or_default()
+        .trim()
+        .trim_end_matches("ago")
+        .trim();
+    match parse_handshake_age(age_text) {
+        Some(age) if age <= threshold => TunnelHealth::Healthy,
+        Some(_) => TunnelHealth::Stale(format!(
+            "the last handshake was {age_text} ago (threshold {}s)",
+            threshold.as_secs()
+        )),
+        None => TunnelHealth::Stale(format!("the last handshake age is unparseable ({age_text:?})")),
+    }
+}
+
+/// Probe a session container's tunnel liveness: one `wg show wg0` as root
+/// through the same [`ContainerExec`] seam the bring-up uses, classified
+/// against `threshold`. This is the monitoring half of ANT-1645 — the
+/// bring-up half ([`bring_up_tunnel`]) is fail-closed at launch; this watches
+/// the tunnel for the lifetime of the session.
+pub async fn probe_tunnel_health<P: ContainerExec>(
+    provider: &P,
+    container_id: &str,
+    threshold: Duration,
+) -> TunnelHealth {
+    let exec = provider
+        .container_exec(
+            container_id,
+            &["wg".into(), "show".into(), "wg0".into()],
+            Some("root"),
+        )
+        .await;
+    classify_wg_show(exec, threshold)
+}
+
+/// The handshake re-establishment budget for one recovery attempt
+/// (ANT-1645): after `wg-quick up`, a reachable peer completes its handshake
+/// within a round trip or two; 15s is a generous margin that still bounds a
+/// dead endpoint's retry storm.
+const RECOVERY_HANDSHAKE_BUDGET: Duration = Duration::from_secs(15);
+
+/// Re-establish a degraded or torn-down tunnel (ANT-1645): `wg-quick down
+/// wg0` (best effort — the device may already be gone, and `wg-quick down` on
+/// a missing device exits non-zero) then `wg-quick up wg0` from the still
+/// bind-mounted staged conf, then a bounded poll for a FRESH handshake.
+///
+/// The down/up pair destroys and recreates the net device, so any
+/// `latest handshake` line the poll sees is necessarily post-recovery — the
+/// `contains` check is sound here exactly as it is in the bring-up.
+/// Deliberately does NOT restart the container: the tunnel is a userspace
+/// device inside it, and a restart would drop the session's app state to fix
+/// a network-layer problem (the user-facing recreate path remains the escape
+/// hatch). `Err` carries the operator-facing failure reason.
+pub async fn recover_tunnel<P: ContainerExec>(
+    provider: &P,
+    container_id: &str,
+) -> Result<(), String> {
+    recover_tunnel_with_budget(provider, container_id, RECOVERY_HANDSHAKE_BUDGET).await
+}
+
+/// [`recover_tunnel`] with the handshake budget injectable, mirroring
+/// [`bring_up_tunnel_with_budgets`]: the unit tests drive the same state
+/// machine with zero budgets so the timeout path is covered without
+/// wall-clock waits.
+async fn recover_tunnel_with_budget<P: ContainerExec>(
+    provider: &P,
+    container_id: &str,
+    budget: Duration,
+) -> Result<(), String> {
+    // Best-effort teardown: a missing device (the Dead shape) makes this
+    // fail, which is exactly what the `up` step needs to succeed next.
+    let _ = provider
+        .container_exec(
+            container_id,
+            &["wg-quick".into(), "down".into(), "wg0".into()],
+            Some("root"),
+        )
+        .await;
+    match provider
+        .container_exec(
+            container_id,
+            &["wg-quick".into(), "up".into(), "wg0".into()],
+            Some("root"),
+        )
+        .await
+    {
+        Some((0, _)) => {}
+        Some((code, out)) => {
+            return Err(format!("wg-quick up wg0 failed (exit {code}): {}", out.trim()))
+        }
+        None => return Err("wg-quick up wg0 produced no exec result".into()),
+    }
+    let start = std::time::Instant::now();
+    let mut last_out: String;
+    loop {
+        last_out = match provider
+            .container_exec(
+                container_id,
+                &["wg".into(), "show".into(), "wg0".into()],
+                Some("root"),
+            )
+            .await
+        {
+            Some((0, out)) if out.contains("latest handshake") => return Ok(()),
+            Some((0, out)) => out,
+            Some((code, out)) => format!("wg show wg0 exited {code}: {out}"),
+            None => "wg show wg0 produced no exec result".to_string(),
+        };
+        if start.elapsed() >= budget {
+            return Err(format!(
+                "the WireGuard handshake did not re-establish within {}: {last_out}",
+                budget.as_secs()
+            ));
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Profile store (`vpn_configs`)
 // ---------------------------------------------------------------------------
 
@@ -1492,6 +1730,182 @@ peer: cGDqGDQ+18byLmDWs+jr83Q7h3/gG2BSScMWUgwarVs=
             "{:?}",
             fake.commands()
         );
+    }
+
+    // --- tunnel-lifetime monitoring (ANT-1645) ---
+    //
+    // The age fixtures mirror `print_time_diff`'s output shapes (singular/
+    // plural per quantity, comma+space separated). The classifier is pure, so
+    // every verdict is covered without a Docker daemon; the recovery state
+    // machine runs on the same scripted [`FakeExec`] as the bring-up tests.
+
+    /// `wg show wg0` with a handshake that completed 4 minutes ago — older
+    /// than the 180s default staleness threshold.
+    const WG_SHOW_OLD_HANDSHAKE: &str = "interface: wg0
+  public key: xIZ5d0E9/u0TUp3r16zxkb1sTR2KM/gxsWAeyLNJ9VU=
+  private key: (hidden)
+  listening port: 52011
+
+peer: cGDqGDQ+18byLmDWs+jr83Q7h3/gG2BSScMWUgwarVs=
+  endpoint: 198.51.100.7:51820
+  allowed ips: 0.0.0.0/0
+  latest handshake: 4 minutes ago
+  transfer: 12.34 KiB received, 5.67 KiB sent
+  persistent keepalive: every 25 seconds";
+
+    /// The default staleness threshold the monitor job reads from settings.
+    const STALE_THRESHOLD: Duration = Duration::from_secs(180);
+
+    #[test]
+    fn parse_handshake_age_understands_wg_show_formats() {
+        assert_eq!(
+            parse_handshake_age("3 seconds"),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(parse_handshake_age("1 second"), Some(Duration::from_secs(1)));
+        assert_eq!(parse_handshake_age("0 seconds"), Some(Duration::ZERO));
+        assert_eq!(
+            parse_handshake_age("1 minute, 23 seconds"),
+            Some(Duration::from_secs(83))
+        );
+        assert_eq!(
+            parse_handshake_age("2 hours, 13 minutes"),
+            Some(Duration::from_secs(7980))
+        );
+        assert_eq!(
+            parse_handshake_age("1 day, 3 hours"),
+            Some(Duration::from_secs(97200))
+        );
+        // No recognizable unit: unparseable, never "healthy".
+        assert_eq!(parse_handshake_age(""), None);
+        assert_eq!(parse_handshake_age("never"), None);
+        assert_eq!(parse_handshake_age("12.34 KiB"), None);
+    }
+
+    #[test]
+    fn classify_wg_show_verdicts() {
+        // A fresh handshake within the threshold.
+        assert_eq!(
+            classify_wg_show(ok(WG_SHOW_HANDSHAKE), STALE_THRESHOLD),
+            TunnelHealth::Healthy
+        );
+        // Boundary: an age exactly equal to the threshold is still healthy.
+        assert_eq!(
+            classify_wg_show(ok(WG_SHOW_HANDSHAKE), Duration::from_secs(3)),
+            TunnelHealth::Healthy
+        );
+        // An old handshake → stale, carrying the observed age.
+        match classify_wg_show(ok(WG_SHOW_OLD_HANDSHAKE), STALE_THRESHOLD) {
+            TunnelHealth::Stale(d) => assert!(d.contains("4 minutes"), "{d}"),
+            other => panic!("expected stale, got {other:?}"),
+        }
+        // A peer that never handshaken → stale (no handshake line at all).
+        match classify_wg_show(ok(WG_SHOW_PEER_NO_HANDSHAKE), STALE_THRESHOLD) {
+            TunnelHealth::Stale(d) => assert!(d.contains("no completed handshake"), "{d}"),
+            other => panic!("expected stale, got {other:?}"),
+        }
+        // The device is gone (non-zero exit) → dead.
+        match classify_wg_show(Some((1, WG_SHOW_NO_DEVICE.to_string())), STALE_THRESHOLD) {
+            TunnelHealth::Dead(d) => assert!(d.contains("No such device"), "{d}"),
+            other => panic!("expected dead, got {other:?}"),
+        }
+        // Exit 0 but no peer configured → dead (traffic would egress directly).
+        match classify_wg_show(ok("interface: wg0\n  listening port: 52011"), STALE_THRESHOLD) {
+            TunnelHealth::Dead(d) => assert!(d.contains("no peer"), "{d}"),
+            other => panic!("expected dead, got {other:?}"),
+        }
+        // Exec-infra failure → inconclusive: a dead daemon must never mark a
+        // tunnel dead (nor clear a real degradation).
+        assert_eq!(classify_wg_show(None, STALE_THRESHOLD), TunnelHealth::Inconclusive);
+        // An unparseable age → stale (fail-visible), never healthy.
+        let bogus = WG_SHOW_HANDSHAKE.replace("3 seconds ago", "banana ago");
+        match classify_wg_show(ok(&bogus), STALE_THRESHOLD) {
+            TunnelHealth::Stale(d) => assert!(d.contains("unparseable"), "{d}"),
+            other => panic!("expected stale, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_tunnel_health_runs_wg_show_as_root() {
+        let fake = FakeExec::new(vec![ok(WG_SHOW_HANDSHAKE)]);
+        assert_eq!(
+            probe_tunnel_health(&fake, "cid-1", STALE_THRESHOLD).await,
+            TunnelHealth::Healthy
+        );
+        assert_eq!(fake.commands(), vec!["wg show wg0".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn recover_tunnel_recreates_the_device_and_verifies_a_fresh_handshake() {
+        let fake = FakeExec::new(vec![
+            ok(""),                 // wg-quick down wg0
+            ok(""),                 // wg-quick up wg0
+            ok(WG_SHOW_HANDSHAKE),  // wg show wg0 → fresh handshake
+        ]);
+        let r = recover_tunnel_with_budget(&fake, "cid-1", Duration::ZERO).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(
+            fake.commands(),
+            vec![
+                "wg-quick down wg0".to_string(),
+                "wg-quick up wg0".to_string(),
+                "wg show wg0".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn recover_tunnel_tolerates_a_missing_device_on_the_down_step() {
+        // The Dead shape: `wg-quick down` fails (no device), but the `up`
+        // step must still run and succeed — the down step is best effort by
+        // construction.
+        let fake = FakeExec::new(vec![
+            Some((1, WG_SHOW_NO_DEVICE.to_string())), // wg-quick down → fails
+            ok(""),                                    // wg-quick up
+            ok(WG_SHOW_HANDSHAKE),                     // fresh handshake
+        ]);
+        assert!(recover_tunnel_with_budget(&fake, "cid-1", Duration::ZERO).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn recover_tunnel_fails_when_wg_quick_up_fails() {
+        let fake = FakeExec::new(vec![
+            ok(""),                                              // down
+            Some((1, "RTNETLINK answers: File exists".to_string())), // up fails
+        ]);
+        let e = recover_tunnel_with_budget(&fake, "cid-1", Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(e.contains("wg-quick up wg0 failed (exit 1)"), "{e}");
+        // No handshake poll ran: the failure is the up step itself.
+        assert_eq!(fake.commands().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn recover_tunnel_fails_closed_when_no_handshake_reestablishes() {
+        // The up step succeeds but the peer never handshakes again (a dead
+        // endpoint): the bounded poll times out with the last output surfaced.
+        let fake = FakeExec::new(vec![
+            ok(""),
+            ok(""),
+            ok(WG_SHOW_PEER_NO_HANDSHAKE), // poll: peer, no handshake — forever
+        ]);
+        let e = recover_tunnel_with_budget(&fake, "cid-1", Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(e.contains("did not re-establish"), "{e}");
+        assert!(e.contains("peer:"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn recover_tunnel_surfaces_exec_infra_failure() {
+        // `None` = the exec itself failed (daemon error): inconclusive must
+        // fail the recovery, not pass it.
+        let fake = FakeExec::new(vec![ok(""), None]); // down ok, up → daemon error
+        let e = recover_tunnel_with_budget(&fake, "cid-1", Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(e.contains("produced no exec result"), "{e}");
     }
 
     #[test]

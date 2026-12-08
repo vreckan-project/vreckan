@@ -124,8 +124,12 @@ inside the container after bring-up (anything with exec/root access can run
 `wg-quick down wg0`), the container's regular default route takes over and
 traffic egresses **directly**, un-tunneled, with nothing blocking it. (A peer
 that stays configured but unreachable black-holes the traffic instead — it does
-not leak.) The server verifies the handshake once at bring-up; it does not
-monitor the tunnel for the lifetime of the session.
+not leak.) The server verifies the handshake at bring-up **and monitors the
+tunnel for the lifetime of the session** (ANT-1645): a stale or torn-down
+tunnel is detected mid-session, flagged on the session, auto-recovered
+within a bounded budget, and alerted — see "Tunnel-lifetime monitoring"
+below. Detection is not enforcement: between a teardown and the detection
+that follows, the container still egresses directly.
 
 The coverage is **AllowedIPs-scoped**. The no-leak / black-hole behavior above
 holds only for a **full-tunnel** profile whose `AllowedIPs` covers the whole
@@ -137,11 +141,72 @@ tunnel in the first place. The "no leak" property is therefore a property of
 full-tunnel routing, not of `wg-quick` or the server — narrow the `AllowedIPs`
 and the uncovered traffic egresses directly by design.
 
-The fail-closed guarantee therefore applies at **launch/recreate time** — the
-session is never marked `ready` without a verified handshake — not for the
-lifetime of the session. If you need traffic to stop when the tunnel stops,
-enforce it outside the container (host firewall rules, or an app image with a
-built-in kill-switch).
+The fail-closed *gate* therefore applies at **launch/recreate time** — the
+session is never marked `ready` without a verified handshake. The session's
+lifetime is covered differently since ANT-1645: the tunnel monitor detects a
+dead or stale tunnel mid-session, flags the session (`vpn_stale`), and runs
+bounded recovery — but it detects and recovers, it does not block, and the
+window between a teardown and detection is still direct egress. If you need
+traffic to stop when the tunnel stops, enforce it outside the container
+(host firewall rules, or an app image with a built-in kill-switch).
+
+## Tunnel-lifetime monitoring
+
+The lifetime gap named above is closed on the detection side (ANT-1645; C2 of
+the 2026-11-09 VPN sidecar sign-off, ANT-1604 condition 4c). A background job
+(`background_vpn_tunnel_monitor_job`, crates/vreckan-catalog/src/catalog.rs)
+probes every **ready** VPN session for the lifetime of the session:
+
+- **Probe.** Each tick, for every session that opted into the VPN and is
+  `ready`, the server runs `docker exec -u root wg show wg0` through the same
+  exec seam the bring-up uses, and classifies the output against the staleness
+  threshold: a `latest handshake` newer than the threshold is **healthy**; a
+  handshake older than the threshold, a peer with no completed handshake, or
+  an unparseable age is **stale**; a non-zero exit (the device is gone — the
+  direct-egress case above) or no peer at all is **dead**; an exec-
+  infrastructure failure is **inconclusive** and skips that session for the
+  tick (a dead Docker daemon must not mark every tunnel dead).
+- **Surface.** A stale/dead verdict is persisted on the session row
+  (`vpn_stale`, `vpn_stale_detail`, `vpn_recovery_attempts`) and surfaced on
+  `GET /api/sessions/{id}/status` and the session list — both keys are omitted
+  while the tunnel is healthy. The session deliberately stays `ready`: the app
+  is still serving, and the flag degrades and marks instead of going silent.
+  The detail text (observed age vs threshold + the recovery outcome) is the
+  session owner's diagnostic; the flag itself is a public health signal.
+- **Recover.** The detecting tick immediately attempts an in-band
+  `wg-quick down wg0` (best effort — the device may be gone) →
+  `wg-quick up wg0` from the still-staged conf → a bounded 15 s poll for a
+  **fresh** handshake (the down/up pair destroys and recreates the device, so
+  any handshake the poll sees is post-recovery). Success clears the flags.
+  Failure retries on later ticks up to 2 consecutive attempts
+  (`VPN_RECOVERY_MAX_ATTEMPTS`; the count persists on the row, so a server
+  restart does not reset the backoff), after which the session stays flagged
+  with one loud `error!` until the tunnel heals on its own — probing
+  continues, only the disruptive recovery is bounded — or the user recreates
+  the session (the recreate success branch clears the flags; the recreate
+  gate itself re-verifies the tunnel fail-closed, untouched). Deliberately
+  **no container restart**: the tunnel is a userspace device inside the app
+  container, and a restart would drop the session's app state to fix a
+  network-layer problem.
+- **Alert.** Per the ops.md conventions (structured `tracing` events on
+  `docker compose logs -f vreckan-http`, proxy-failure-log-style suppression):
+  one edge-triggered `warn!` per degradation episode (healthy→stale, carrying
+  the `wg` output), one `error!` when the recovery budget is spent, one
+  `info!` on stale→healthy recovery. Never one line per tick — the
+  suppression state derives from the persisted flags.
+- **Tune.** `vpn_tunnel_monitor_interval_seconds` (default 60, floor 10) and
+  `vpn_tunnel_stale_seconds` (default 180, floor 30) — admin-editable, re-read
+  every tick, so edits apply without a restart. The 180 s default is ~ the
+  2-minute rekey cadence implied by `PersistentKeepalive = 25`, plus margin;
+  worst-case detection is ≈ interval + threshold (~4 min at defaults).
+
+What this is **not**: a kill-switch, and not instant. Traffic still egresses
+directly in the window between a teardown and the detection/recovery that
+follows; an unreachable peer reads as stale (its handshake age grows) —
+flagged and bounded-recovered like any other degradation, even though its
+traffic black-holes rather than leaks; and a split-tunnel profile's covered-
+prefix gaps always egress directly by design (AllowedIPs scoping above).
+Enforcement stays the operator's — or the app image's.
 
 ## Image-dependency note (validated)
 
@@ -166,4 +231,6 @@ API). This resolves the earlier parser gap.
 - Operator reference (where keys live, launch delivery, rotation/revocation,
   visibility contract): [ops.md §9 — BYOVPN](./ops.md).
 - Tracking: parent follow-up ANT-1537 (non-blocking); in-container bring-up —
-  mod + `NET_ADMIN` + `wg-quick` + handshake verification — ANT-1598.
+  mod + `NET_ADMIN` + `wg-quick` + handshake verification — ANT-1598;
+  tunnel-lifetime monitoring (staleness detection + bounded recovery +
+  alerting) — ANT-1645 (C2 of the 2026-11-09 sidecar sign-off).
