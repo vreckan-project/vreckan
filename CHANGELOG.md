@@ -9,6 +9,35 @@ is committed normally in `vreckan`. The changelog is the authoritative
 record of what shipped in each release — see
 [`docs/release.md`](./docs/release.md) for the conventions.
 
+## 2026-12-09 — base-image bump + no app-source changes since v0.13.10
+
+- **The build base advanced to the 2026-12-09 bake**
+  (`vreckan-base-build` `sha256:ec9b0774bd39…` →
+  `sha256:07ae64d64b8f…`; `.base-image-digest` and the `Dockerfile`
+  build-stage `FROM` re-pointed together, ANT-277). The re-bake is
+  **lockfile-driven** — `vreckan.dep-digest` `bdaff96f…` →
+  `a8d47b94…` — following the one dependency move that reached `main`
+  after the 2026-12-03 bake: `serde_json` 1.0.154 → 1.0.157 (PR #347 /
+  ANT-1643, shipped in v0.13.8 — the RUSTSEC-2026-0649 RawValue
+  validation and RUSTSEC-2026-0650 parse-stack-overflow fixes). The
+  fixed `serde_json` was already in the crate graph, so the re-bake
+  adds no new external crate — it refreshes the base's warm crates.io
+  cache to the patched version. The lockfile's only other delta is the
+  workspace members' own `0.13.4 → 0.13.10` version lines, which the
+  dep-hash normalizes away. Toolchain unchanged: Rust 1.99.1, parent
+  `rust:1.99.1-slim` still at `sha256:f6c4a35d…`. The bake carries
+  workflow `main` at `vreckan.workflow-sha` `4f129301…` (moved from
+  `417a3bd1…`) and `vreckan.source-sha` `20dad3a3…` → `f899dfac9…`
+  (the bake now sits on v0.13.10's tip). The no-baked-`CARGO_BUILD_JOBS`
+  caveat keeps standing (ANT-1040) — ad-hoc `docker run` dev sessions
+  should keep passing `-e CARGO_BUILD_JOBS=4`.
+- **No app-source changes since v0.13.10** — `git log v0.13.10..HEAD`
+  is empty. v0.13.10 (cut 2026-12-08 MST) is the per-push auto-bump
+  covering the ANT-1666 file-manager zero-homedirs UI fix (PR #354)
+  and the ANT-1648 BYOVPN kill-switch (PR #349); this release carries
+  the base re-point only, its version number auto-assigned by the
+  per-push source gate on merge.
+
 ## 2026-12-03 — base-image bump + no app-source changes since v0.13.4
 
 - **The build base advanced to the 2026-12-03 bake**
