@@ -35,8 +35,18 @@ record of what shipped in each release — see
   is empty. v0.13.10 (cut 2026-12-08 MST) is the per-push auto-bump
   covering the ANT-1666 file-manager zero-homedirs UI fix (PR #354)
   and the ANT-1648 BYOVPN kill-switch (PR #349); this release carries
-  the base re-point only, its version number auto-assigned by the
-  per-push source gate on merge.
+  the base re-point plus the runtime-image security fix below, its
+  version number auto-assigned by the per-push source gate on merge.
+- **The runtime image's glibc upgrades to `2.41-12+deb13u6`**
+  (CVE-2026-136270 — unsanitized `OUTPUT_CHARSET` handling, HIGH,
+  published 2026-12-09, fixed in trixie-security): `libc6`/`libc-bin`
+  join the runtime stage's explicit `apt-get upgrade` line, which also
+  busts the stale BuildKit apt-layer cache that kept shipping the
+  pre-fix glibc and held the Trivy scan gate red — the second
+  occurrence of the residual class the ANT-1603 note predicted, fixed
+  in the PR #344 shape (command-string change + explicit upgrade, no
+  allowlist). It rides this release via the source gate's re-cut of
+  the bump PR after the base re-point landed.
 
 ## 2026-12-03 — base-image bump + no app-source changes since v0.13.4
 

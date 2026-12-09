@@ -78,6 +78,19 @@ FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f0
 # update re-stales the layer until the cache is busted again; a
 # periodic cache-bust or scheduled image rebuild would close that
 # class.
+# The libc packages join the explicit-upgrade line (CVE-2026-136270,
+# ANT-1675) — the "future Debian security update" residual above,
+# recurring: glibc's unsanitized OUTPUT_CHARSET handling (HIGH,
+# published 2026-12-09) is fixed in 2.41-12+deb13u6
+# (trixie-security). The digest-pinned trixie-slim base above ships
+# 2.41-12+deb13u4 and the BuildKit-cached layer the release builds
+# kept reusing held ...u5, so when the advisory reached the Trivy DB
+# the image scan went red and held the per-push bump PR — and with it
+# the nightly release cycle — behind the strict scan gate. Same
+# resolution as every prior case in this block: a changed command
+# string (forced cache miss) + the explicit upgrade. Verified locally
+# on the pinned base: the layer resolves libc6/libc-bin to
+# 2.41-12+deb13u6 from trixie-security, with no dep conflicts.
 RUN apt-get update -y && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       ca-certificates \
@@ -87,7 +100,9 @@ RUN apt-get update -y && \
       libzstd1 \
       libssl3t64 \
       openssl \
-      openssl-provider-legacy && \
+      openssl-provider-legacy \
+      libc6 \
+      libc-bin && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
