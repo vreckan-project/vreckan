@@ -1377,6 +1377,23 @@ input[type="checkbox"] {
   margin-top: 16px;
 }
 
+/* Zero-home-dir empty state (ANT-1666): centered guidance + create CTA shown
+   in place of the file manager chrome when the user has no home directories. */
+.fm-empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  text-align: center;
+  padding: 44px 20px;
+}
+
+.fm-empty-state .empty-state {
+  padding: 0;
+  max-width: 52ch;
+}
+
 /* Shares list */
 .share-row {
   display: flex;

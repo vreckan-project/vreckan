@@ -39,6 +39,8 @@
     "size": "Size",
     "modified": "Modified",
     "empty": "No files here.",
+    "noHomeDirs": "No home directories yet — create one to start managing files.",
+    "createHomeDir": "Create home directory",
     "activeShares": "Active shares",
     "folder": "Folder",
     "pageInfo": "Page {page} of {totalPages} · {total} items",

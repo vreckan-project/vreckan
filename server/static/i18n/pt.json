@@ -39,6 +39,8 @@
     "size": "Tamanho",
     "modified": "Modificado",
     "empty": "Nenhum arquivo aqui.",
+    "noHomeDirs": "Ainda não há diretórios home — crie um para começar a gerenciar seus arquivos.",
+    "createHomeDir": "Criar diretório home",
     "activeShares": "Compartilhamentos ativos",
     "folder": "Pasta",
     "pageInfo": "Página {page} de {totalPages} · {total} itens",

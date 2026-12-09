@@ -39,6 +39,8 @@
     "size": "サイズ",
     "modified": "変更日",
     "empty": "ファイルはありません。",
+    "noHomeDirs": "まだホームディレクトリがありません — ファイルの管理を始めるために作成してください。",
+    "createHomeDir": "ホームディレクトリを作成",
     "activeShares": "アクティブな共有",
     "folder": "フォルダー",
     "pageInfo": "ページ {page} / {totalPages} · {total} 件",

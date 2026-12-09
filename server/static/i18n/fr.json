@@ -39,6 +39,8 @@
     "size": "Taille",
     "modified": "Modifié",
     "empty": "Aucun fichier ici.",
+    "noHomeDirs": "Pas encore de dossiers personnels — créez-en un pour commencer à gérer vos fichiers.",
+    "createHomeDir": "Créer un dossier personnel",
     "activeShares": "Partages actifs",
     "folder": "Dossier",
     "pageInfo": "Page {page} sur {totalPages} · {total} éléments",
