@@ -158,7 +158,7 @@
     "saved": "Na-save ang VPN.",
     "deleted": "Kinuratin ang VPN.",
     "deleteConfirm": "Aalisin ang iyong VPN configuration at ang naaayos na private key nito?",
-    "visibilityNote": "Paalala: ang sinumang makakapag-exec sa isang app na nag-launch sa pamamagitan ng VPN na ito ay maaaring magbasa ng iyong key."
+    "visibilityNote": "Paalala: sa loob ng container, root at ang owner ng key file lang ang maaaring magbasa ng iyong key — sa mga LSIO-based na image, ang owner na ito ay ang app user (UID 1000); hindi maaaring magbasa ang iba pang users."
   },
   "password": {
     "title": "Baguhin ang password",

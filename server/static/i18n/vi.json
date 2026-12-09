@@ -158,7 +158,7 @@
     "saved": "Đã lưu VPN.",
     "deleted": "Đã gỡ VPN.",
     "deleteConfirm": "Gỡ cấu hình VPN và khóa riêng được lưu của nó?",
-    "visibilityNote": "Lưu ý: bất kỳ ai có thể thực hiện lệnh (exec) trong ứng dụng được khởi động qua VPN này đều có thể đọc khóa riêng của bạn."
+    "visibilityNote": "Lưu ý: trong container chỉ root và chủ sở hữu tệp chứa khóa có thể đọc khóa riêng của bạn — trên image dựa trên LSIO, chủ sở hữu đó là người dùng ứng dụng (UID 1000); người dùng khác không đọc được."
   },
   "password": {
     "title": "Đổi mật khẩu",

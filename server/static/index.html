@@ -484,7 +484,7 @@
         <label for="vpn-key" data-i18n="vpn.privateKey">Private key (first add or rotation only)</label>
         <input type="password" id="vpn-key" placeholder="Base64 private key" autocomplete="new-password" spellcheck="false">
         <p class="muted" id="vpn-key-hint" data-i18n="vpn.privateKeyHint">Leave blank to keep the currently stored key.</p>
-        <p class="muted" data-i18n="vpn.visibilityNote">Note: anyone who can exec into an app launched through this VPN can read your key.</p>
+        <p class="muted" data-i18n="vpn.visibilityNote">Note: in the container only root and the key file's owner can read your key — on LSIO-based images that owner is the app user (UID 1000); other users cannot.</p>
       </div>
       <p id="vpn-key-required" class="muted" hidden data-i18n="vpn.keyRequired">A private key is required — paste a .conf that includes it, or enter it below.</p>
       <p id="vpn-error" class="error" role="alert" hidden></p>
