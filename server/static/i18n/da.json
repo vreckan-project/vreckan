@@ -158,7 +158,7 @@
     "saved": "VPN gemt.",
     "deleted": "VPN fjernet.",
     "deleteConfirm": "Fjerner du din VPN-konfiguration og dens opbevarede private nøgle?",
-    "visibilityNote": "Bemærk: alle, der kan køre exec i en app, der er startet gennem denne VPN, kan læse din nøgle."
+    "visibilityNote": "Bemærk: i containeren kan kun root og ejeren af nøglefilen læse din nøgle — på LSIO-baserede images er ejeren app-brugeren (UID 1000); andre brugere kan ikke."
   },
   "password": {
     "title": "Skift adgangskode",

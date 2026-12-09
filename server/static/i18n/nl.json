@@ -158,7 +158,7 @@
     "saved": "VPN opgeslagen.",
     "deleted": "VPN verwijderd.",
     "deleteConfirm": "Je VPN-configuratie en de daarin bewaarde privésleutel verwijderen?",
-    "visibilityNote": "Let op: iedereen die in een via deze VPN gestart app kan exec'en, kan je sleutel lezen."
+    "visibilityNote": "Let op: in de container kunnen alleen root en de eigenaar van het sleutelbestand je sleutel lezen — op LSIO-gebaseerde images is dat de app-gebruiker (UID 1000); andere gebruikers niet."
   },
   "password": {
     "title": "Wachtwoord wijzigen",

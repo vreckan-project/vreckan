@@ -158,7 +158,7 @@
     "saved": "VPN gespeichert.",
     "deleted": "VPN entfernt.",
     "deleteConfirm": "Deine VPN-Konfiguration und ihren gespeicherten Private Key entfernen?",
-    "visibilityNote": "Hinweis: Jeder, der in eine über diese VPN gestartete App hineinexecen kann, kann deinen Schlüssel lesen."
+    "visibilityNote": "Hinweis: Im Container können nur root und der Besitzer der Schlüsseldatei deinen Schlüssel lesen — auf LSIO-basierten Images ist dieser der App-Benutzer (UID 1000); andere Benutzer nicht."
   },
   "password": {
     "title": "Passwort ändern",

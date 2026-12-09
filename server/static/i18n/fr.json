@@ -158,7 +158,7 @@
     "saved": "VPN enregistré.",
     "deleted": "VPN supprimé.",
     "deleteConfirm": "Supprimer votre configuration VPN et sa clé privée stockée ?",
-    "visibilityNote": "Remarque : toute personne pouvant exécuter une commande (exec) dans une app lancée via ce VPN peut lire votre clé."
+    "visibilityNote": "Remarque : dans le conteneur, seuls root et le propriétaire du fichier de clé peuvent lire votre clé — sur les images basées sur LSIO, ce propriétaire est l'utilisateur de l'app (UID 1000) ; les autres utilisateurs non."
   },
   "password": {
     "title": "Changer le mot de passe",

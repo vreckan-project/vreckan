@@ -158,7 +158,7 @@
     "saved": "VPN kaydedildi.",
     "deleted": "VPN kaldırıldı.",
     "deleteConfirm": "VPN yapılandırmanız ve saklanan gizli anahtarı kaldırısın mı?",
-    "visibilityNote": "Not: Bu VPN üzerinden başlatılan bir uygulamada exec yapabilecek herkes gizli anahtarınızı okuyabilir."
+    "visibilityNote": "Not: konteyner içinde yalnızca root ve anahtar dosyasının sahibi gizli anahtarınızı okuyabilir — LSIO tabanlı imajlarda bu sahip uygulama kullanıcısıdır (UID 1000); diğer kullanıcılar okuyamaz."
   },
   "password": {
     "title": "Parolayı değiştir",

@@ -158,7 +158,7 @@
     "saved": "VPN salvato.",
     "deleted": "VPN rimosso.",
     "deleteConfirm": "Rimuovere la tua configurazione VPN e la sua chiave privata salvata?",
-    "visibilityNote": "Nota: chiunque possa eseguire un comando (exec) in un'app avviata tramite questa VPN può leggere la tua chiave."
+    "visibilityNote": "Nota: nel container solo root e il proprietario del file della chiave possono leggere la tua chiave — sulle immagini basate su LSIO quel proprietario è l'utente dell'app (UID 1000); altri utenti no."
   },
   "password": {
     "title": "Cambia password",

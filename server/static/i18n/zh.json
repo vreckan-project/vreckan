@@ -158,7 +158,7 @@
     "saved": "VPN 已保存。",
     "deleted": "VPN 已移除。",
     "deleteConfirm": "移除你的 VPN 配置及其已保存的私钥？",
-    "visibilityNote": "注意:任何能够对你通过此 VPN 启动的应用执行 exec 的人都可以读取你的私钥。"
+    "visibilityNote": "注意:在容器内，只有 root 和密钥文件的所有者才能读取你的私钥 — 在基于 LSIO 的镜像上，该所有者就是应用用户（UID 1000）；其他用户无法读取。"
   },
   "password": {
     "title": "更改密码",
