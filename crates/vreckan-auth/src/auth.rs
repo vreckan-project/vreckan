@@ -134,6 +134,7 @@ pub async fn save_auth_tokens(state: &AppState) -> Result<(), DbErr> {
         am.insert(&txn).await?;
     }
     if state.db.fail_writes.load(std::sync::atomic::Ordering::Relaxed) {
+        let _ = txn.rollback().await;
         return Err(vreckan_core::db::Db::simulated_write_failure());
     }
     txn.commit().await?;

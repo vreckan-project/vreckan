@@ -782,7 +782,8 @@ pre-creates and owns the directory, so no other change is needed.
 ├── acme/                      ACME cert mirror (best-effort; the config DB is the source of truth)
 ├── secrets/
 │   └── byovpn/                BYOVPN (ANT-850): per-user WireGuard private keys (0600) + staged per-session wg0.conf (0400); dir 0700
-├── byovpn_mod/                BYOVPN (ANT-1598): sideloaded `vreckan-wg` LSIO docker-mod → `vreckan-wg/mod-repo-packages-to-install.list` (apt-installs wireguard-tools at boot)
+├── byovpn_mod/                BYOVPN (ANT-1598/ANT-1648): sideloaded LSIO docker-mods → `vreckan-wg/mod-repo-packages-to-install.list` (apt-installs wireguard-tools at boot) + `vreckan-sudo/` (sudoers drop-in `etc/sudoers.d/vreckan-vpn` revoking the app user's passwordless sudo)
+├── fw/                        BYOVPN (ANT-1648): rendered host egress ruleset `vreckan-fw.nft` (regenerated on every reconcile; applied via the `vreckan-fw-helper` sidecar)
 ├── autostart_cache/           cached autostart scripts
 ├── app_stores_cache/          cached app-store YAML files
 └── backups/                   backup archives (0600)
@@ -807,9 +808,14 @@ modal. The vreckan server owns the key handling **and** the tunnel bring-up:
 it sideloads the LSIO `vreckan-wg` mod (which apt-installs `wireguard-tools` at
 boot), grants the container `NET_ADMIN`, and once the container is ready it
 brings `wg0` up itself via `docker exec -u root wg-quick up wg0` and verifies the
-handshake. The **image** only needs to provide the standard LSIO `/docker-mods`
-sideload + `init-mods-package-install` hook that stock `lscr.io/*` images do. See
-[BYOVPN.md](./BYOVPN.md) for the full bring-up sequence.
+handshake. Since ANT-1648 it also **enforces tunnel-only egress at the host
+level** (the kill-switch — a per-session nftables allowlist applied through the
+bundled `vreckan-fw-helper` sidecar, fail-closed at launch) and **revokes the
+app user's passwordless sudo** inside the container (the `vreckan-sudo` mod +
+a fail-closed readiness probe). The **image** only needs to provide the standard
+LSIO `/docker-mods` sideload + `init-mods-package-install` hook that stock
+`lscr.io/*` images do. See [BYOVPN.md](./BYOVPN.md) for the full bring-up and
+enforcement sequence.
 
 **Where the secrets live.** The non-secret half of the profile (label,
 endpoint, peer public key, allowed IPs, interface address) is a `vpn_configs`
@@ -831,8 +837,23 @@ stages a per-session copy **`0400`** in the secrets directory, bind-mounts it
 (read-only at `/mods/vreckan-wg`, advertised via `DOCKER_MODS`/
 `DOCKER_MODS_SIDELOAD`) so `wireguard-tools` is apt-installed at boot, adds the
 `NET_ADMIN` capability to the container's `docker_overrides.cap_add` (merged, not
-clobbered), and sets `VRECKAN_VPN=1` in the container environment. The key is
-never passed via environment variable. The staged per-session file is removed on
+clobbered), and sets `VRECKAN_VPN=1` in the container environment. Since
+ANT-1648 the same opt-in also sideloads the **`vreckan-sudo`** mod (merged into
+the same `DOCKER_MODS` list) that revokes the app user's passwordless sudo, and
+after the bring-up's posture checks the server applies the session's host egress
+ruleset (the kill-switch; fail-closed at launch). Two settings shape this:
+`byovpn_dns_resolver` (when set, the container's `/etc/resolv.conf` is rewritten
+to that resolver during bring-up — the original kept at
+`/etc/resolv.conf.vreckan-bak`, copied only when no backup exists so a
+recreate/flap does not clobber it; the value must be an IP literal) and
+`byovpn_firewall_enabled` (default `true`; `false` removes the managed table and
+manages nothing). Both are also editable on the admin Settings page, which
+overrides the `VRECKAN_BYOVPN_*` environment variables. The bundled
+`docker-compose.yml` ships the `vreckan-fw-helper` sidecar the ruleset is applied
+through; a deployment outside the bundled compose must provide an equivalent
+exec target named `vreckan-fw-helper` (root, `NET_ADMIN`, host network,
+netfilter-capable) or VPN launches fail closed at the apply. The key is never
+passed via environment variable. The staged per-session file is removed on
 session stop and on a failed launch (best effort).
 
 **Failure mode: fail-closed with a loud message.** If the user opts in
@@ -840,21 +861,25 @@ without a stored profile the launch fails with 400 "No VPN is configured.
 Add one in the VPN panel first."; if the key file is missing, 400 "VPN key
 not found on the server." — the app does not silently fall back to direct
 egress. Once the container is up, the bring-up is *also* fail-closed: the
-server confirms the `wg` tool is present, runs `wg-quick up wg0` as root, and
-waits for a completed handshake; if any step times out (a bad key, an
-unreachable endpoint, or a non-LSIO image without the mod sideload) the session
-is marked `launch_failed` with the tool's own error output rather than marked
-`ready` — the user sees the tunnel problem, not a silent direct-egress tunnel.
-That hold applies at launch/recreate time only; it is **not a kill-switch** — if
-the tunnel is torn down mid-session the container can egress directly until the
-tunnel-lifetime monitor (ANT-1645, below) detects and recovers it (see the
-"No kill-switch" note in [BYOVPN.md](./BYOVPN.md)). Two further egress/cleanup
-facts belong in the operator's threat model: there is a **pre-tunnel egress
-window** (the container serves nginx/selkies/app and egresses directly until
-`bring_up_tunnel` completes, and every boot re-runs the mod's apt install), and a
-failed VPN gate/recreate **stops the session's containers** rather than leaving
-them running against a dead tunnel — see the "Pre-tunnel egress window" and
-failed-launch cleanup notes in [BYOVPN.md](./BYOVPN.md).
+server confirms the `wg` tool is present, runs `wg-quick up wg0` as root, waits
+for a completed handshake, rewrites the container's DNS when
+`byovpn_dns_resolver` is set, and runs the fail-closed sudo-posture probe; then
+the catalog applies the session's host egress ruleset (fail-closed — a launch
+whose ruleset cannot be applied is failed, never `ready` unenforced). Any step
+failing (a bad key, an unreachable endpoint, a non-LSIO image without the mod
+sideload, a dead firewall helper) marks the session `launch_failed` with the
+tool's own error output rather than `ready` — the user sees the tunnel problem,
+not a silent direct-egress tunnel. Since ANT-1648 the hold is **also a
+kill-switch**: if the tunnel is torn down mid-session the container's egress is
+dropped at the host instead of leaking directly (the per-session nftables
+allowlist; see the "Kill-switch" section in [BYOVPN.md](./BYOVPN.md)). Two
+further egress/cleanup facts belong in the operator's threat model: there is a
+**pre-tunnel egress window** (the container serves nginx/selkies/app and
+egresses directly until `bring_up_tunnel` completes, and every boot re-runs the
+mod's apt install), and a failed VPN gate/recreate **stops the session's
+containers** rather than leaving them running against a dead tunnel — see the
+"Pre-tunnel egress window" and failed-launch cleanup notes in
+[BYOVPN.md](./BYOVPN.md).
 
 **Tunnel-lifetime monitoring (ANT-1645).** The server does not stop watching
 at bring-up: a background job probes `wg show wg0` inside every ready VPN
@@ -876,13 +901,25 @@ per transition, never per tick: `WARN  [<session-id>] BYOVPN monitor: tunnel
 degraded — <reason>; recovery attempt 1/2 failed: <error>`, then `ERROR
 ... tunnel recovery exhausted after 2 attempts — ...` when the budget is
 spent, and `INFO ... recovery re-established the handshake` / `... VPN
-degradation cleared` on recovery. This is detection + recovery, **not a
-kill-switch**: between a teardown and detection the container still egresses
-directly (see the "No kill-switch" note in [BYOVPN.md](./BYOVPN.md)).
+degradation cleared` on recovery. This is detection + recovery, **not the
+enforcement**: the host-side ruleset (ANT-1648, above) is what drops a torn-
+down tunnel's traffic meanwhile (see the "Kill-switch" section in
+[BYOVPN.md](./BYOVPN.md)).
 
 **Rotation & revocation.** Re-saving a key from the VPN panel overwrites the
 stored key file; sessions already running keep the config staged at their
 launch and pick up the new key on their next launch/reconnect. Deleting the
-VPN from the panel removes both the profile row and the key file. The panel
-surfaces the visibility contract: anyone who can `exec` into an app launched
-through the VPN can read the key.
+VPN from the panel removes both the profile row and the key file. The
+visibility contract is **enforced as far as staging allows** (ANT-1648): the
+private key is never in the DB or the API, and the staged `wg0.conf` that
+carries it is mode `0400` owned by the **server** user (UID 1000 — the server
+process runs as this user and the data tree is chowned `1000:1000`),
+bind-mounted **read-only** into the container. The guarantee: on the host only
+that user and root can read the key, and a non-root in-container user cannot
+rewrite the staged conf or, with passwordless sudo revoked, tear `wg0` down to
+undo enforcement. Key *readability* by in-container app code is UID-dependent:
+on LSIO-convention images the app user is `abc` (UID 1000), which **owns** the
+`0400` file, so app code there can read the key; an app user with a different
+UID cannot. Root-owned staging — true read enforcement against the app user —
+would need a root write path into the secrets dir and is deferred; the in-app
+panel's own wording is a separate follow-up (ANT-1644 F-E).

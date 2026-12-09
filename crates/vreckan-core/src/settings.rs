@@ -103,6 +103,8 @@ pub const SETTING_DEFINITIONS: &[SettingDef] = &[
     SettingDef { name: "acme_dns_provider_config", type_: "str", default: "", help: "JSON object with credentials for the selected DNS provider (e.g. {\"hosted_zone_id\":\"Z...\"} for route53, {\"api_token\":\"...\",\"domain\":\"example.com\"} for digitalocean)." },
     // --- BYOVPN (ANT-850) ---
     SettingDef { name: "byovpn_secrets_dir", type_: "str", default: "/data/secrets/byovpn", help: "Owner-only directory holding per-user BYOVPN WireGuard private keys (each written 0600, never in the DB or the API). Launch-time wg0.conf files generated for a session are staged here 0400 and mounted read-only into the container." },
+    SettingDef { name: "byovpn_firewall_enabled", type_: "bool", default: "true", help: "Apply the host-side nftables kill-switch for BYOVPN sessions (ANT-1648): a container may only reach its WireGuard endpoint's UDP port and the configured DNS resolver. Set to false only to debug connectivity — it removes the filter, it does not widen the tunnel." },
+    SettingDef { name: "byovpn_dns_resolver", type_: "str", default: "", help: "IP address of the DNS resolver BYOVPN containers should use (the container's resolv.conf is rewritten to it at tunnel start). Empty keeps the Docker embedded resolver, whose queries are relayed by dockerd from the host network namespace and bypass the kill-switch — the documented residual leak." },
     // --- BYOVPN tunnel-lifetime monitoring (ANT-1645) ---
     SettingDef { name: "vpn_tunnel_monitor_interval_seconds", type_: "int", default: "60", help: "How often the background job probes `wg show wg0` inside ready VPN sessions for handshake staleness (in seconds). Clamped to a 10-second floor; re-read every tick, so admin edits apply without a restart." },
     SettingDef { name: "vpn_tunnel_stale_seconds", type_: "int", default: "180", help: "A VPN session's last WireGuard handshake is older than this many seconds before the session is flagged VPN-degraded (and bounded tunnel recovery starts). Clamped to a 30-second floor; must exceed the monitoring interval to be meaningful." },
@@ -118,7 +120,10 @@ fn parse_value(type_: &str, raw: &str) -> String {
                 "false".to_string()
             }
         }
-        "int" => raw.parse::<i64>().map(|v| v.to_string()).unwrap_or_else(|_| "0".to_string()),
+        "int" => raw
+            .parse::<i64>()
+            .map(|v| v.to_string())
+            .unwrap_or_else(|_| "0".to_string()),
         _ => raw.to_string(),
     }
 }
@@ -205,6 +210,11 @@ pub struct Settings {
     pub acme_dns_provider_config: String,
     /// Owner-only directory for per-user BYOVPN private keys (ANT-850).
     pub byovpn_secrets_dir: String,
+    /// Host-side kill-switch enforcement for BYOVPN sessions (ANT-1648).
+    pub byovpn_firewall_enabled: bool,
+    /// Operator-chosen DNS resolver (IP literal) for BYOVPN containers
+    /// (ANT-1648); empty keeps the Docker embedded resolver.
+    pub byovpn_dns_resolver: String,
     /// Tunnel-lifetime monitor cadence + staleness threshold (ANT-1645).
     pub vpn_tunnel_monitor_interval_seconds: i64,
     pub vpn_tunnel_stale_seconds: i64,
@@ -342,6 +352,8 @@ impl Settings {
             acme_cloudflare_zone_id: get("acme_cloudflare_zone_id"),
             acme_dns_provider_config: get("acme_dns_provider_config"),
             byovpn_secrets_dir: get("byovpn_secrets_dir"),
+            byovpn_firewall_enabled: get_bool("byovpn_firewall_enabled"),
+            byovpn_dns_resolver: get("byovpn_dns_resolver"),
             vpn_tunnel_monitor_interval_seconds: get_int("vpn_tunnel_monitor_interval_seconds"),
             vpn_tunnel_stale_seconds: get_int("vpn_tunnel_stale_seconds"),
         }
@@ -425,6 +437,8 @@ impl Settings {
             "acme_cloudflare_zone_id" => self.acme_cloudflare_zone_id.clone(),
             "acme_dns_provider_config" => self.acme_dns_provider_config.clone(),
             "byovpn_secrets_dir" => self.byovpn_secrets_dir.clone(),
+            "byovpn_firewall_enabled" => self.byovpn_firewall_enabled.to_string(),
+            "byovpn_dns_resolver" => self.byovpn_dns_resolver.clone(),
             "vpn_tunnel_monitor_interval_seconds" => self.vpn_tunnel_monitor_interval_seconds.to_string(),
             "vpn_tunnel_stale_seconds" => self.vpn_tunnel_stale_seconds.to_string(),
             "tls_http_redirect_enabled" => self.tls_http_redirect_enabled.to_string(),
@@ -572,24 +586,54 @@ impl Settings {
         match self.db_backend.as_str() {
             "postgres" | "postgresql" => {
                 let port = if self.db_port > 0 { self.db_port } else { 5432 };
-                let user = if self.db_user.is_empty() { "postgres" } else { &self.db_user };
-                let name = if self.db_name.is_empty() { "vreckan" } else { &self.db_name };
-                let host = if self.db_host.is_empty() { "localhost" } else { &self.db_host };
+                let user = if self.db_user.is_empty() {
+                    "postgres"
+                } else {
+                    &self.db_user
+                };
+                let name = if self.db_name.is_empty() {
+                    "vreckan"
+                } else {
+                    &self.db_name
+                };
+                let host = if self.db_host.is_empty() {
+                    "localhost"
+                } else {
+                    &self.db_host
+                };
                 if self.db_pass.is_empty() {
                     format!("postgres://{}@{}:{}/{}", user, host, port, name)
                 } else {
-                    format!("postgres://{}:{}@{}:{}/{}", user, self.db_pass, host, port, name)
+                    format!(
+                        "postgres://{}:{}@{}:{}/{}",
+                        user, self.db_pass, host, port, name
+                    )
                 }
             }
             "mysql" | "mariadb" => {
                 let port = if self.db_port > 0 { self.db_port } else { 3306 };
-                let user = if self.db_user.is_empty() { "root" } else { &self.db_user };
-                let name = if self.db_name.is_empty() { "vreckan" } else { &self.db_name };
-                let host = if self.db_host.is_empty() { "localhost" } else { &self.db_host };
+                let user = if self.db_user.is_empty() {
+                    "root"
+                } else {
+                    &self.db_user
+                };
+                let name = if self.db_name.is_empty() {
+                    "vreckan"
+                } else {
+                    &self.db_name
+                };
+                let host = if self.db_host.is_empty() {
+                    "localhost"
+                } else {
+                    &self.db_host
+                };
                 if self.db_pass.is_empty() {
                     format!("mysql://{}@{}:{}/{}", user, host, port, name)
                 } else {
-                    format!("mysql://{}:{}@{}:{}/{}", user, self.db_pass, host, port, name)
+                    format!(
+                        "mysql://{}:{}@{}:{}/{}",
+                        user, self.db_pass, host, port, name
+                    )
                 }
             }
             _ => {

@@ -23,38 +23,32 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{debug, error, info, warn};
 
-use vreckan_auth::auth;
 use crate::docker_provider::{DockerProvider, LaunchResult, VolumeSpec};
+use vreckan_auth::auth;
 // Re-exported from core after the ANT-812 split: these helpers moved there
 // to break the central-cluster cycles, but the public
 // `vreckan::catalog::{random_token,random_uuid,save_sessions,load_sessions}`
 // paths (the `vreckan` facade, `main.rs`, the test suite) must keep
 // resolving.
-pub use vreckan_core::shared::{random_token, random_uuid};
-pub use vreckan_core::state::{load_sessions, save_sessions};
 use vreckan_acme::e2ee;
-use vreckan_core::entities;
-use vreckan_sessions::session_shares;
-use vreckan_core::settings::Settings;
-use vreckan_core::state::AppState;
 use vreckan_auth::user_manager;
+use vreckan_core::entities;
+use vreckan_core::settings::Settings;
+pub use vreckan_core::shared::{random_token, random_uuid};
+use vreckan_core::state::AppState;
+pub use vreckan_core::state::{load_sessions, save_sessions};
+use vreckan_sessions::session_shares;
 // Re-exported so the pre-split paths (`catalog::InstalledApp`, ...) keep
 // resolving from other crates (ANT-770).
 use vreckan_core::shared::GpuInfo;
 pub use vreckan_core::shared::{
-    AvailableAppProviderConfig, AppStore, EnvVar, InstalledApp, InstalledAppProviderConfig,
-    SelkiesProbe, default_true, is_safe_path_segment,
+    default_true, is_safe_path_segment, AppStore, AvailableAppProviderConfig, EnvVar, InstalledApp,
+    InstalledAppProviderConfig, SelkiesProbe,
 };
 
 // ---------------------------------------------------------------------------
 // Models
 // ---------------------------------------------------------------------------
-
-
-
-
-
-
 
 /// The public (E2EE) view of an app, returned by `POST /api/applications`.
 /// Mirrors `models.Application`. `type` is the store-config app type
@@ -189,7 +183,9 @@ pub async fn load_installed_apps(state: &AppState) -> Result<(), sea_orm::DbErr>
     if let Some(e) = state.db.fail_reads_error() {
         return Err(e);
     }
-    let rows = entities::installed_app::Entity::find().all(&state.db.conn).await?;
+    let rows = entities::installed_app::Entity::find()
+        .all(&state.db.conn)
+        .await?;
     let mut apps = HashMap::new();
     for row in rows {
         match serde_json::from_value::<InstalledApp>(row.data) {
@@ -236,7 +232,9 @@ pub async fn save_installed_apps(state: &AppState) -> Result<(), sea_orm::DbErr>
             id: ActiveValue::Set(row.id),
             data: ActiveValue::NotSet,
         };
-        entities::installed_app::Entity::delete(am).exec(&txn).await?;
+        entities::installed_app::Entity::delete(am)
+            .exec(&txn)
+            .await?;
     }
     for app in apps.values() {
         let data = match serde_json::to_value(app) {
@@ -250,13 +248,23 @@ pub async fn save_installed_apps(state: &AppState) -> Result<(), sea_orm::DbErr>
             id: ActiveValue::Set(app.id.clone()),
             data: ActiveValue::Set(data),
         };
-        entities::installed_app::Entity::insert(am).exec(&txn).await?;
+        entities::installed_app::Entity::insert(am)
+            .exec(&txn)
+            .await?;
     }
-    if state.db.fail_writes.load(std::sync::atomic::Ordering::Relaxed) {
+    if state
+        .db
+        .fail_writes
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        let _ = txn.rollback().await;
         return Err(vreckan_core::db::Db::simulated_write_failure());
     }
     txn.commit().await?;
-    info!("Saved {} installed application(s) to the database.", apps.len());
+    info!(
+        "Saved {} installed application(s) to the database.",
+        apps.len()
+    );
     Ok(())
 }
 
@@ -276,7 +284,9 @@ pub async fn load_app_stores(state: &AppState) -> Result<(), sea_orm::DbErr> {
     if let Some(e) = state.db.fail_reads_error() {
         return Err(e);
     }
-    let rows = entities::app_store::Entity::find().all(&state.db.conn).await?;
+    let rows = entities::app_store::Entity::find()
+        .all(&state.db.conn)
+        .await?;
     if rows.is_empty() {
         let default = AppStore {
             name: "SealSkin Apps".to_string(),
@@ -286,7 +296,10 @@ pub async fn load_app_stores(state: &AppState) -> Result<(), sea_orm::DbErr> {
             name: ActiveValue::Set(default.name.clone()),
             url: ActiveValue::Set(default.url.clone()),
         };
-        if let Err(e) = entities::app_store::Entity::insert(am).exec(&state.db.conn).await {
+        if let Err(e) = entities::app_store::Entity::insert(am)
+            .exec(&state.db.conn)
+            .await
+        {
             warn!("Failed to seed default app store: {e}");
         }
         *state.app_stores.write().await = vec![default];
@@ -297,7 +310,10 @@ pub async fn load_app_stores(state: &AppState) -> Result<(), sea_orm::DbErr> {
     migrate_vreckan_apps_to_sealskin_apps(state, &mut rows).await;
     let stores: Vec<AppStore> = rows
         .into_iter()
-        .map(|r| AppStore { name: r.name, url: r.url })
+        .map(|r| AppStore {
+            name: r.name,
+            url: r.url,
+        })
         .collect();
     let count = stores.len();
     *state.app_stores.write().await = stores;
@@ -378,7 +394,11 @@ async fn migrate_vreckan_apps_to_sealskin_apps(
                 id: ActiveValue::Set(row.id),
                 data: ActiveValue::Set(data),
             };
-            if entities::installed_app::Entity::update(am).exec(conn).await.is_ok() {
+            if entities::installed_app::Entity::update(am)
+                .exec(conn)
+                .await
+                .is_ok()
+            {
                 backfilled += 1;
             } else {
                 warn!("App store migration: failed to backfill installed app source");
@@ -393,7 +413,9 @@ async fn migrate_vreckan_apps_to_sealskin_apps(
         key: ActiveValue::Set("VRECKAN_SESSION_PORT".to_string()),
         value: ActiveValue::NotSet,
     };
-    let _ = entities::app_setting::Entity::delete(orphan).exec(conn).await;
+    let _ = entities::app_setting::Entity::delete(orphan)
+        .exec(conn)
+        .await;
     // Keep the in-memory installed-app set consistent regardless of load
     // order (main.rs loads the installed apps before the stores; the test
     // harness loads the stores first).
@@ -441,7 +463,12 @@ pub async fn save_app_stores(state: &AppState) -> Result<(), sea_orm::DbErr> {
         };
         entities::app_store::Entity::insert(am).exec(&txn).await?;
     }
-    if state.db.fail_writes.load(std::sync::atomic::Ordering::Relaxed) {
+    if state
+        .db
+        .fail_writes
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        let _ = txn.rollback().await;
         return Err(vreckan_core::db::Db::simulated_write_failure());
     }
     txn.commit().await?;
@@ -459,11 +486,10 @@ pub async fn save_app_stores(state: &AppState) -> Result<(), sea_orm::DbErr> {
 async fn read_sessions_table(
     db: &vreckan_core::db::Db,
 ) -> Result<HashMap<String, Value>, sea_orm::DbErr> {
-    let rows = entities::session_record::Entity::find().all(&db.conn).await?;
-    Ok(rows
-        .into_iter()
-        .map(|r| (r.session_id, r.data))
-        .collect())
+    let rows = entities::session_record::Entity::find()
+        .all(&db.conn)
+        .await?;
+    Ok(rows.into_iter().map(|r| (r.session_id, r.data)).collect())
 }
 
 /// Whether a session's containers are *verified dead*: the session has at
@@ -484,10 +510,7 @@ async fn session_verified_dead(session_data: &Value) -> bool {
     };
     let mut any_entry = false;
     for (_app_id, container_info) in registry.iter() {
-        let Some(instance_id) = container_info
-            .get("instance_id")
-            .and_then(Value::as_str)
-        else {
+        let Some(instance_id) = container_info.get("instance_id").and_then(Value::as_str) else {
             continue;
         };
         any_entry = true;
@@ -582,7 +605,10 @@ fn yaml_file_to_json(path: &str) -> Option<Value> {
 /// dropdown when no custom templates exist (ANT-655).
 pub fn template_with_provenance(mut data: Value, provenance: &str) -> Value {
     if let Some(obj) = data.as_object_mut() {
-        obj.insert("provenance".to_string(), Value::String(provenance.to_string()));
+        obj.insert(
+            "provenance".to_string(),
+            Value::String(provenance.to_string()),
+        );
     }
     data
 }
@@ -621,7 +647,10 @@ pub async fn load_app_templates(state: &AppState) {
     }
 
     // User-defined templates from the database (override built-ins by name).
-    if let Ok(rows) = entities::app_template::Entity::find().all(&state.db.conn).await {
+    if let Ok(rows) = entities::app_template::Entity::find()
+        .all(&state.db.conn)
+        .await
+    {
         for row in rows {
             let settings = row.settings.clone();
             // A DB row overriding a built-in of the same name is a custom
@@ -637,7 +666,11 @@ pub async fn load_app_templates(state: &AppState) {
                 row.name,
                 template_with_provenance(
                     value,
-                    if is_seeded_default { "default" } else { "custom" },
+                    if is_seeded_default {
+                        "default"
+                    } else {
+                        "custom"
+                    },
                 ),
             );
         }
@@ -650,10 +683,16 @@ pub async fn load_app_templates(state: &AppState) {
             name: ActiveValue::Set("Default".to_string()),
             settings: ActiveValue::Set(serde_json::json!({})),
         };
-        if let Err(e) = entities::app_template::Entity::insert(am).exec(&state.db.conn).await {
+        if let Err(e) = entities::app_template::Entity::insert(am)
+            .exec(&state.db.conn)
+            .await
+        {
             warn!("Failed to seed default template: {e}");
         }
-        templates.insert("Default".to_string(), template_with_provenance(default, "default"));
+        templates.insert(
+            "Default".to_string(),
+            template_with_provenance(default, "default"),
+        );
     }
 
     let count = templates.len();
@@ -670,12 +709,11 @@ pub async fn load_app_templates(state: &AppState) {
 pub fn load_template_schema_yaml(settings: &Settings) -> Result<Vec<Value>, String> {
     let path = &settings.template_schema_path;
     match yaml_file_to_json(path) {
-        Some(v) => Ok(
-            v.get("settings")
-                .and_then(|s| s.as_array())
-                .cloned()
-                .unwrap_or_default(),
-        ),
+        Some(v) => Ok(v
+            .get("settings")
+            .and_then(|s| s.as_array())
+            .cloned()
+            .unwrap_or_default()),
         None => Err(format!(
             "could not load the template schema YAML at {path} \
              (set VRECKAN_TEMPLATE_SCHEMA_PATH); the editor baseline is unavailable"
@@ -708,7 +746,10 @@ pub async fn load_template_schema(state: &AppState) -> Result<(), String> {
         .filter_map(|s| s.get("name").and_then(|v| v.as_str()).map(String::from))
         .collect();
 
-    let mut rows = match entities::template_schema_setting::Entity::find().all(conn).await {
+    let mut rows = match entities::template_schema_setting::Entity::find()
+        .all(conn)
+        .await
+    {
         Ok(rows) => rows,
         Err(e) => {
             warn!("Failed to load template schema: {e}");
@@ -728,19 +769,34 @@ pub async fn load_template_schema(state: &AppState) -> Result<(), String> {
                 name: ActiveValue::Set(name.clone()),
                 sort_order: ActiveValue::Set(i as i32),
                 label: ActiveValue::Set(
-                    ys.get("label").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    ys.get("label")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
                 ),
                 description: ActiveValue::Set(
-                    ys.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    ys.get("description")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
                 ),
                 category: ActiveValue::Set(
-                    ys.get("category").and_then(|v| v.as_str()).unwrap_or("general").to_string(),
+                    ys.get("category")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("general")
+                        .to_string(),
                 ),
                 type_: ActiveValue::Set(
-                    ys.get("type").and_then(|v| v.as_str()).unwrap_or("text").to_string(),
+                    ys.get("type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("text")
+                        .to_string(),
                 ),
                 default: ActiveValue::Set(
-                    ys.get("default").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    ys.get("default")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
                 ),
                 current: ActiveValue::Set(None),
                 docker: ActiveValue::Set(
@@ -750,16 +806,24 @@ pub async fn load_template_schema(state: &AppState) -> Result<(), String> {
                     ys.get("options").cloned().unwrap_or(serde_json::json!([])),
                 ),
             };
-            if let Err(e) = entities::template_schema_setting::Entity::insert(am).exec(conn).await {
+            if let Err(e) = entities::template_schema_setting::Entity::insert(am)
+                .exec(conn)
+                .await
+            {
                 warn!("Failed to seed template schema row '{name}': {e}");
                 seed_failures.push(name);
             }
         }
-        rows = match entities::template_schema_setting::Entity::find().all(conn).await {
+        rows = match entities::template_schema_setting::Entity::find()
+            .all(conn)
+            .await
+        {
             Ok(rows) => rows,
             Err(e) => {
                 warn!("Failed to reload template schema: {e}");
-                return Err(format!("failed to reload template schema after seeding: {e}"));
+                return Err(format!(
+                    "failed to reload template schema after seeding: {e}"
+                ));
             }
         };
         if !seed_failures.is_empty() {
@@ -809,7 +873,12 @@ pub async fn load_template_schema(state: &AppState) -> Result<(), String> {
     info!(
         "Template schema loaded ({} settings); global default GPU: {}.",
         settings_list.len(),
-        state.global_default_gpu.read().await.as_deref().unwrap_or("none")
+        state
+            .global_default_gpu
+            .read()
+            .await
+            .as_deref()
+            .unwrap_or("none")
     );
     Ok(())
 }
@@ -836,7 +905,9 @@ pub async fn detect_gpus(state: &AppState) {
         let mut nvidia_index = 0;
         for device in render_devices {
             let driver_path = format!("{drm}/{device}/device/driver");
-            let target = std::fs::read_link(&driver_path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            let target = std::fs::read_link(&driver_path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
             let driver = std::path::Path::new(&target)
                 .file_name()
                 .and_then(|f| f.to_str())
@@ -930,12 +1001,11 @@ pub async fn inspect_self_container(state: &AppState) {
         }))
         .await
     {
-        if let Some(c) = list
-            .iter()
-            .find(|c| c.names.as_ref().is_some_and(|names| {
-                names.iter().any(|n| n.trim_start_matches('/') == "vreckan")
-            }))
-        {
+        if let Some(c) = list.iter().find(|c| {
+            c.names
+                .as_ref()
+                .is_some_and(|names| names.iter().any(|n| n.trim_start_matches('/') == "vreckan"))
+        }) {
             if let Some(id) = &c.id {
                 container = client.inspect_container(id, None).await.ok();
             }
@@ -951,7 +1021,10 @@ pub async fn inspect_self_container(state: &AppState) {
             return;
         }
     };
-    info!("Found self-container '{}'. Inspecting mounts.", container.name.unwrap_or_default());
+    info!(
+        "Found self-container '{}'. Inspecting mounts.",
+        container.name.unwrap_or_default()
+    );
 
     // Build the path prefix map from the container's mounts.
     let mut prefix_map = HashMap::new();
@@ -994,10 +1067,12 @@ pub async fn inspect_self_container(state: &AppState) {
 pub fn user_can_access_app(app: &InstalledApp, username: &str, user_groups: &[String]) -> bool {
     let allowed_users = &app.users;
     let allowed_groups = &app.groups;
-    allowed_users.iter().any(|u| u == "*" || u == "all" || u == username)
-        || allowed_groups.iter().any(|g| {
-            g == "*" || g == "all" || user_groups.iter().any(|ug| ug == g)
-        })
+    allowed_users
+        .iter()
+        .any(|u| u == "*" || u == "all" || u == username)
+        || allowed_groups
+            .iter()
+            .any(|g| g == "*" || g == "all" || user_groups.iter().any(|ug| ug == g))
 }
 
 // ---------------------------------------------------------------------------
@@ -1170,7 +1245,10 @@ pub fn extract_docker_overrides(settings_dict: &Value) -> HashMap<String, Value>
         }
         match k.as_str() {
             "DOCKER_PRIVILEGED" => {
-                overrides.insert("privileged".into(), Value::Bool(val.eq_ignore_ascii_case("true")));
+                overrides.insert(
+                    "privileged".into(),
+                    Value::Bool(val.eq_ignore_ascii_case("true")),
+                );
             }
             "DOCKER_CAP_ADD" => {
                 overrides.insert("cap_add".into(), Value::from(parse_list(&val)));
@@ -1219,16 +1297,25 @@ pub fn extract_docker_overrides(settings_dict: &Value) -> HashMap<String, Value>
                 overrides.insert("extra_hosts".into(), Value::from(parse_list(&val)));
             }
             "DOCKER_SYSCTLS" => {
-                overrides.insert("sysctls".into(), serde_json::to_value(parse_kv(&val, '=')).unwrap_or_default());
+                overrides.insert(
+                    "sysctls".into(),
+                    serde_json::to_value(parse_kv(&val, '=')).unwrap_or_default(),
+                );
             }
             "DOCKER_TMPFS" => {
-                overrides.insert("tmpfs".into(), serde_json::to_value(parse_kv(&val, ':')).unwrap_or_default());
+                overrides.insert(
+                    "tmpfs".into(),
+                    serde_json::to_value(parse_kv(&val, ':')).unwrap_or_default(),
+                );
             }
             "DOCKER_BIND_MOUNTS" => {
                 overrides.insert("volumes".into(), Value::from(parse_list(&val)));
             }
             "DOCKER_ENV" => {
-                overrides.insert("environment".into(), serde_json::to_value(parse_kv(&val, '=')).unwrap_or_default());
+                overrides.insert(
+                    "environment".into(),
+                    serde_json::to_value(parse_kv(&val, '=')).unwrap_or_default(),
+                );
             }
             _ => {}
         }
@@ -1433,7 +1520,10 @@ fn sanitize_for_filename(name: &str) -> String {
         .split(|c: char| c.is_whitespace() || c == '_')
         .collect::<Vec<_>>()
         .join("-");
-    let s: String = s.chars().filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-').collect();
+    let s: String = s
+        .chars()
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
+        .collect();
     s.chars().take(50).collect()
 }
 
@@ -1457,7 +1547,6 @@ pub fn get_unique_filename(directory: &str, filename: &str) -> String {
     }
 }
 
-
 /// The owner's session URL. Carries the session's `access_token` (the
 /// first-hit `initial_session_auth` validates it and sets the session cookie;
 /// the WebSocket path and existing consumers rely on it) **and** the same
@@ -1470,7 +1559,6 @@ pub fn get_unique_filename(directory: &str, filename: &str) -> String {
 pub fn owner_session_url(session_id: &str, access_token: &str) -> String {
     format!("/api/apps/session/{session_id}/?access_token={access_token}&token={access_token}")
 }
-
 
 // ---------------------------------------------------------------------------
 // Background image pull
@@ -1541,9 +1629,8 @@ fn apply_pull_progress_event(prog: &mut Value, line: &Value) {
         if total > 0 {
             prog["total"] = Value::Number(total.into());
             prog["current"] = Value::Number(current.into());
-            prog["percentage"] = Value::from(
-                ((current as f64 / total as f64) * 1000.0).round() / 10.0,
-            );
+            prog["percentage"] =
+                Value::from(((current as f64 / total as f64) * 1000.0).round() / 10.0);
         }
     }
 }
@@ -1555,9 +1642,9 @@ fn update_pull_progress(state: &AppState, image_name: &str, line: &Value) {
         .pull_progress
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let prog = progress
-        .entry(image_name.to_string())
-        .or_insert(serde_json::json!({ "status": "pulling", "percentage": null, "current": 0, "total": 0 }));
+    let prog = progress.entry(image_name.to_string()).or_insert(
+        serde_json::json!({ "status": "pulling", "percentage": null, "current": 0, "total": 0 }),
+    );
     apply_pull_progress_event(prog, line);
 }
 
@@ -1574,7 +1661,11 @@ pub async fn do_pull_and_cache_image(
     // keeps the `tokio::spawn`-ed task from doing a real, slow bollard pull
     // that would block the test runtime from draining.
     if state.pull_noop.load(std::sync::atomic::Ordering::Relaxed) {
-        state.pull_status.write().await.insert(image_name.to_string(), "queued".to_string());
+        state
+            .pull_status
+            .write()
+            .await
+            .insert(image_name.to_string(), "queued".to_string());
         let _ = app;
         return;
     }
@@ -1595,7 +1686,11 @@ pub async fn do_pull_and_cache_image(
             return;
         }
     };
-    state.pull_status.write().await.insert(image_name.to_string(), "pulling".to_string());
+    state
+        .pull_status
+        .write()
+        .await
+        .insert(image_name.to_string(), "pulling".to_string());
     state
         .pull_progress
         .lock()
@@ -1604,7 +1699,9 @@ pub async fn do_pull_and_cache_image(
             image_name.to_string(),
             serde_json::json!({ "status": "pulling", "percentage": null, "current": 0, "total": 0 }),
         );
-    let provider = match DockerProvider::new(serde_json::json!({ "provider_config": { "image": image_name } })) {
+    let provider = match DockerProvider::new(
+        serde_json::json!({ "provider_config": { "image": image_name } }),
+    ) {
         // The caller already holds the permit (ANT-668); the provider
         // must not re-acquire it.
         Ok(p) => p.with_pull_sem(sem).pull_sem_held(true),
@@ -1614,7 +1711,10 @@ pub async fn do_pull_and_cache_image(
                 .write()
                 .await
                 .insert(image_name.to_string(), "pull_failed".to_string());
-            warn!("Failed to connect to Docker for pull of '{image_name}': {}", e.detail);
+            warn!(
+                "Failed to connect to Docker for pull of '{image_name}': {}",
+                e.detail
+            );
             return;
         }
     };
@@ -1638,7 +1738,11 @@ pub async fn do_pull_and_cache_image(
             if let Some(info) = local_info {
                 entry.insert(
                     "sha".to_string(),
-                    info.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()).map(Value::from).unwrap_or(Value::Null),
+                    info.get("id")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .map(Value::from)
+                        .unwrap_or(Value::Null),
                 );
                 entry.insert(
                     "digests".to_string(),
@@ -1755,8 +1859,14 @@ pub async fn persist_image_metadata(
     }
     if let Some((remote_digest, update_available)) = remote_check {
         entry.insert("remote_digest".to_string(), Value::from(remote_digest));
-        entry.insert("update_available".to_string(), Value::Bool(update_available));
-        entry.insert("last_update_checked_at".to_string(), Value::from(now_unix_secs()));
+        entry.insert(
+            "update_available".to_string(),
+            Value::Bool(update_available),
+        );
+        entry.insert(
+            "last_update_checked_at".to_string(),
+            Value::from(now_unix_secs()),
+        );
     }
 }
 
@@ -1774,7 +1884,9 @@ pub async fn cache_local_image_metadata(state: &AppState, image_name: &str) {
     {
         Some(fake_local_image_info())
     } else {
-        let provider = match DockerProvider::new(serde_json::json!({ "provider_config": { "image": image_name } })) {
+        let provider = match DockerProvider::new(
+            serde_json::json!({ "provider_config": { "image": image_name } }),
+        ) {
             Ok(p) => p,
             Err(e) => {
                 warn!(
@@ -1899,7 +2011,11 @@ pub async fn run_auto_update_tick(state: &AppState) {
                 .unwrap_or_default();
             let update_available = remote_digest
                 .as_ref()
-                .map(|rd| !local_digests.iter().any(|d| d.as_str().map(|s| s.contains(rd)).unwrap_or(false)))
+                .map(|rd| {
+                    !local_digests
+                        .iter()
+                        .any(|d| d.as_str().map(|s| s.contains(rd)).unwrap_or(false))
+                })
                 .unwrap_or(false);
             persist_image_metadata(
                 &state,
@@ -1910,7 +2026,12 @@ pub async fn run_auto_update_tick(state: &AppState) {
             .await;
             if enabled && update_available && image_apps.iter().any(|a| a.auto_update) {
                 let already = matches!(
-                    state.pull_status.read().await.get(&image).map(|s| s.as_str()),
+                    state
+                        .pull_status
+                        .read()
+                        .await
+                        .get(&image)
+                        .map(|s| s.as_str()),
                     Some("queued") | Some("pulling")
                 );
                 if !already {
@@ -1970,7 +2091,7 @@ pub async fn background_auto_update_job(state: AppState) {
             job.last_check_at = Some(now);
             job.next_check_at = Some(now + interval as f64);
         } // write guard dropped here — readers (e.g. the auto_update_status
-        // endpoint) no longer block for the whole sleep (ANT-348)
+          // endpoint) no longer block for the whole sleep (ANT-348)
         tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
     }
 }
@@ -2258,8 +2379,6 @@ async fn run_vpn_monitor_tick(state: &AppState, threshold: std::time::Duration) 
 // Launch-time selkies capability probe (ANT-438)
 // ---------------------------------------------------------------------------
 
-
-
 /// Parse `selkies --version` output (`selkies 2.0.0`) into
 /// `(major_version, version_string)`.
 pub fn parse_selkies_version(output: &str) -> Option<(u32, String)> {
@@ -2267,7 +2386,9 @@ pub fn parse_selkies_version(output: &str) -> Option<(u32, String)> {
         let tok = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.');
         let mut parts = tok.split('.');
         let Some(major) = parts.next() else { continue };
-        let Some(major) = major.parse::<u32>().ok() else { continue };
+        let Some(major) = major.parse::<u32>().ok() else {
+            continue;
+        };
         let rest_ok = parts.all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
         if rest_ok {
             return Some((major, tok.to_string()));
@@ -2339,7 +2460,8 @@ pub async fn probe_selkies_capability(
     if let Some(verdict) = match req.send().await {
         Ok(resp) => {
             let status = resp.status().as_u16();
-            let ct = resp.headers()
+            let ct = resp
+                .headers()
                 .get(reqwest::header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
@@ -2362,15 +2484,17 @@ pub async fn probe_selkies_capability(
     }
 
     // Step 2: confirm by exec when the HTTP answer is ambiguous.
-    let instance_id = session.get("instance_id").and_then(|v| v.as_str()).unwrap_or("");
-    if let Some((code, out)) =
-        provider
-            .container_exec(
-                instance_id,
-                &["selkies".to_string(), "--version".to_string()],
-                None,
-            )
-            .await
+    let instance_id = session
+        .get("instance_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if let Some((code, out)) = provider
+        .container_exec(
+            instance_id,
+            &["selkies".to_string(), "--version".to_string()],
+            None,
+        )
+        .await
     {
         let preview: String = out.chars().take(80).collect();
         info!(
@@ -2378,9 +2502,13 @@ pub async fn probe_selkies_capability(
         );
         if let Some((major, version)) = parse_selkies_version(&out) {
             return if major >= 2 {
-                SelkiesProbe::Secure { version: Some(version) }
+                SelkiesProbe::Secure {
+                    version: Some(version),
+                }
             } else {
-                SelkiesProbe::Legacy { version: Some(version) }
+                SelkiesProbe::Legacy {
+                    version: Some(version),
+                }
             };
         }
         // The exec ran but the binary is missing: pre-2.0 stack.
@@ -2592,7 +2720,9 @@ pub async fn launch_common(
                             }
                             Some(existing) => {
                                 if k == "devices" || k == "volumes" {
-                                    if let (Some(a), Some(b)) = (existing.as_array_mut(), v.as_array()) {
+                                    if let (Some(a), Some(b)) =
+                                        (existing.as_array_mut(), v.as_array())
+                                    {
                                         for item in b {
                                             if !a.contains(item) {
                                                 a.push(item.clone());
@@ -2600,7 +2730,9 @@ pub async fn launch_common(
                                         }
                                     }
                                 } else if k == "environment" {
-                                    if let (Some(a), Some(b)) = (existing.as_object_mut(), v.as_object()) {
+                                    if let (Some(a), Some(b)) =
+                                        (existing.as_object_mut(), v.as_object())
+                                    {
                                         for (ek, ev) in b {
                                             a.entry(ek.clone()).or_insert_with(|| ev.clone());
                                         }
@@ -2625,7 +2757,10 @@ pub async fn launch_common(
         .get("persistent_storage")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
-        && (home_name.is_none() || home_name.map(|h| h.to_lowercase() != "cleanroom").unwrap_or(true));
+        && (home_name.is_none()
+            || home_name
+                .map(|h| h.to_lowercase() != "cleanroom")
+                .unwrap_or(true));
 
     let ephemeral_base = format!("{}/vreckan_ephemeral", settings.storage_path);
 
@@ -2634,7 +2769,11 @@ pub async fn launch_common(
         std::fs::create_dir_all(&p).ok();
         host_mount_path = Some(p);
     } else if app.is_meta_app {
-        let template_path = format!("{}/{}", settings.home_templates_path, app.home_template_name.clone().unwrap_or_default());
+        let template_path = format!(
+            "{}/{}",
+            settings.home_templates_path,
+            app.home_template_name.clone().unwrap_or_default()
+        );
         if !std::path::Path::new(&template_path).is_dir() {
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -2656,7 +2795,10 @@ pub async fn launch_common(
                 copy_tree(&template_path, &p);
             }
             host_mount_path = Some(p);
-            shared_files_path = Some(format!("{}/{}/_vreckan_shared_files", settings.storage_path, username));
+            shared_files_path = Some(format!(
+                "{}/{}/_vreckan_shared_files",
+                settings.storage_path, username
+            ));
         } else {
             let p = format!("{}/{}", ephemeral_base, uuid::Uuid::new_v4());
             info!(
@@ -2673,12 +2815,17 @@ pub async fn launch_common(
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
             && app.home_directories;
-        let effective_home = if use_persistent { home_name } else { Some("cleanroom") };
+        let effective_home = if use_persistent {
+            home_name
+        } else {
+            Some("cleanroom")
+        };
         match effective_home {
             Some(h) if h.to_lowercase() != "cleanroom" => {
-                let p = std::path::Path::new(&format!("{}/{}/{}", settings.storage_path, username, h))
-                    .to_string_lossy()
-                    .into_owned();
+                let p =
+                    std::path::Path::new(&format!("{}/{}/{}", settings.storage_path, username, h))
+                        .to_string_lossy()
+                        .into_owned();
                 if !std::path::Path::new(&p).is_dir() {
                     return Err((
                         StatusCode::NOT_FOUND,
@@ -2686,7 +2833,10 @@ pub async fn launch_common(
                     ));
                 }
                 host_mount_path = Some(p);
-                shared_files_path = Some(format!("{}/{}/_vreckan_shared_files", settings.storage_path, username));
+                shared_files_path = Some(format!(
+                    "{}/{}/_vreckan_shared_files",
+                    settings.storage_path, username
+                ));
             }
             _ => {
                 let p = format!("{}/{}", ephemeral_base, uuid::Uuid::new_v4());
@@ -2707,7 +2857,10 @@ pub async fn launch_common(
     let global_default = state.global_default_gpu.read().await.clone();
     let mut gpu_config: Option<GpuInfo> = None;
     let user_selected_gpu = selected_gpu.map(|g| !g.is_empty()).unwrap_or(false)
-        && effective_settings.get("gpu").and_then(|v| v.as_bool()).unwrap_or(false);
+        && effective_settings
+            .get("gpu")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
     if user_selected_gpu {
         let sel = selected_gpu.unwrap_or("");
         let gpu_info = gpus.iter().find(|g| g.device == sel).cloned();
@@ -2720,7 +2873,8 @@ pub async fn launch_common(
                 ))
             }
         };
-        if gpu_info.r#type.as_deref() == Some("nvidia") && !app.provider_config.base.nvidia_support {
+        if gpu_info.r#type.as_deref() == Some("nvidia") && !app.provider_config.base.nvidia_support
+        {
             return Err((
                 StatusCode::BAD_REQUEST,
                 format!("App '{}' does not support Nvidia GPUs.", app.name),
@@ -2735,8 +2889,10 @@ pub async fn launch_common(
         gpu_config = Some(gpu_info);
     } else if let Some(gd) = &global_default {
         if let Some(gpu_info) = gpus.iter().find(|g| &g.device == gd).cloned() {
-            let ok = (gpu_info.r#type.as_deref() != Some("nvidia") || app.provider_config.base.nvidia_support)
-                && (gpu_info.r#type.as_deref() != Some("dri3") || app.provider_config.base.dri3_support);
+            let ok = (gpu_info.r#type.as_deref() != Some("nvidia")
+                || app.provider_config.base.nvidia_support)
+                && (gpu_info.r#type.as_deref() != Some("dri3")
+                    || app.provider_config.base.dri3_support);
             if ok {
                 info!(
                     "[{session_id}] Using global default GPU '{}' for '{}'.",
@@ -2747,14 +2903,17 @@ pub async fn launch_common(
         }
     }
     if let Some(g) = &gpu_config {
-        if g.r#type.as_deref() == Some("dri3") || (g.r#type.as_deref() == Some("nvidia") && wayland_mode) {
+        if g.r#type.as_deref() == Some("dri3")
+            || (g.r#type.as_deref() == Some("nvidia") && wayland_mode)
+        {
             final_env.insert("DRI_NODE".into(), g.device.clone());
             final_env.insert("DRINODE".into(), g.device.clone());
         }
     }
 
     // --- Autostart script injection ----------------------------------------
-    let (autostart_content, autostart_subpath) = resolve_autostart(state, &app, wayland_mode, &session_id);
+    let (autostart_content, autostart_subpath) =
+        resolve_autostart(state, &app, wayland_mode, &session_id);
     if let (Some(content), Some(subpath)) = (&autostart_content, &autostart_subpath) {
         let mut hmp = host_mount_path.clone();
         if hmp.is_none() {
@@ -2824,8 +2983,10 @@ pub async fn launch_common(
                 }
             }
             if open_file_on_launch {
-                let container_file_path =
-                    format!("{}/Desktop/files/{actual_filename}", settings.container_config_path);
+                let container_file_path = format!(
+                    "{}/Desktop/files/{actual_filename}",
+                    settings.container_config_path
+                );
                 final_env.insert("VRECKAN_FILE".into(), container_file_path);
                 launch_context = Some(serde_json::json!({ "type": "file", "value": fname }));
             }
@@ -2916,9 +3077,13 @@ pub async fn launch_common(
         // `svc-nginx` in the image's s6 graph, so the `wg` tool is present by the
         // time the container passes its readiness health check.
         let settings_for_mod = settings.clone();
-        let mod_dir = tokio::task::spawn_blocking(move || {
-            crate::vpn::write_vpn_mod(&settings_for_mod)
-        })
+        let (mod_dir, sudo_mod_dir) = tokio::task::spawn_blocking(
+            move || -> std::io::Result<(std::path::PathBuf, std::path::PathBuf)> {
+                let dir = crate::vpn::write_vpn_mod(&settings_for_mod)?;
+                let sudo = crate::vpn::write_sudo_mod(&settings_for_mod)?;
+                Ok((dir, sudo))
+            },
+        )
         .await
         .map_err(|e| {
             (
@@ -2929,7 +3094,7 @@ pub async fn launch_common(
         .map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to prepare the VPN mod: {e}"),
+                format!("Failed to prepare the VPN mods: {e}"),
             )
         })?;
         let mod_dir_path = mod_dir.to_string_lossy().to_string();
@@ -2941,6 +3106,23 @@ pub async fn launch_common(
                 mode: "ro".into(),
             },
         );
+        // (ANT-1648 2-A) The sudo-revocation mod ships beside the wg mod: the
+        // image's `%sudo ... NOPASSWD: ALL` line would otherwise let anything
+        // in the session's desktop become root without a password — the
+        // host-side kill-switch would be trivially undone from inside (e.g. by
+        // rewriting resolv.conf back). The mod's sudoers drop-in re-states
+        // the group rule without NOPASSWD and turns on sudo usage logging;
+        // the bring-up's `verify_sudo_posture` probe fails the session closed
+        // when the revocation did not take effect.
+        let sudo_mod_dir_path = sudo_mod_dir.to_string_lossy().to_string();
+        let sudo_mod_host = abspath(&translate_path_to_host(&prefix_map, &sudo_mod_dir_path));
+        volumes.insert(
+            sudo_mod_host,
+            VolumeSpec {
+                bind: format!("/mods/{}", crate::vpn::SUDO_MOD_NAME),
+                mode: "ro".into(),
+            },
+        );
         // Merge rather than clobber (ANT-1598 F2): an app image or template
         // that already declares a `DOCKER_MODS` list keeps it, with ours
         // appended. `DOCKER_MODS_SIDELOAD=true` is what makes the image apply
@@ -2948,13 +3130,20 @@ pub async fn launch_common(
         // pre-existing remote mod sharing the list would be skipped by
         // `run_mods_local`. That is latent (no catalog app declares one today);
         // the warn keeps it loud and `docs/BYOVPN.md` records the constraint.
-        let mod_name = crate::vpn::VPN_MOD_NAME;
-        let merged_mods = append_docker_mod(&mut final_env, mod_name);
+        // Capture the app/template-declared list *before* ours is appended, so
+        // the warn fires on the app's own mods rather than on our first
+        // (list-creating) append.
+        let app_declared_mods = final_env
+            .get("DOCKER_MODS")
+            .cloned()
+            .filter(|s| !s.trim().is_empty());
+        append_docker_mod(&mut final_env, crate::vpn::VPN_MOD_NAME);
+        append_docker_mod(&mut final_env, crate::vpn::SUDO_MOD_NAME);
         let mod_list = final_env.get("DOCKER_MODS").cloned().unwrap_or_default();
         final_env.insert("DOCKER_MODS_SIDELOAD".into(), "true".into());
-        if merged_mods {
+        if app_declared_mods.is_some() {
             warn!(
-                "[{session_id}] BYOVPN: the app already declares DOCKER_MODS ({mod_list}); {mod_name} was appended. LSIO applies DOCKER_MODS_SIDELOAD to every entry, so the app's own mod(s) are skipped by run_mods_local for this session."
+                "[{session_id}] BYOVPN: the app already declares DOCKER_MODS ({mod_list}); vreckan-wg and vreckan-sudo were appended. LSIO applies DOCKER_MODS_SIDELOAD to every entry, so the app's own mod(s) are skipped by run_mods_local for this session."
             );
         }
 
@@ -2965,7 +3154,7 @@ pub async fn launch_common(
         ensure_net_admin(&mut app_config_dict);
 
         info!(
-            "[{session_id}] BYOVPN enabled for {username} (endpoint {}): staged wg0.conf (ro /etc/wireguard/wg0.conf) + mod (ro /mods/{mod_name}, DOCKER_MODS sideload), NET_ADMIN added",
+            "[{session_id}] BYOVPN enabled for {username} (endpoint {}): staged wg0.conf (ro /etc/wireguard/wg0.conf) + mods (ro /mods/vreckan-wg, ro /mods/vreckan-sudo, DOCKER_MODS sideload), NET_ADMIN added",
             profile.endpoint
         );
     }
@@ -2980,7 +3169,10 @@ pub async fn launch_common(
         let mut obj = serde_json::Map::new();
         // The key is the controller token value itself (mirrors Python, where
         // the dict is `{ controller_token: {...} }`).
-        obj.insert(controller_token.clone().unwrap_or_default(), Value::Object(ct));
+        obj.insert(
+            controller_token.clone().unwrap_or_default(),
+            Value::Object(ct),
+        );
         Some(Value::Object(obj))
     } else {
         // Plain session: the owner is addressed in the token table by the
@@ -3001,10 +3193,22 @@ pub async fn launch_common(
     // missing container can be re-launched (recreate / relaunch after reboot).
     let mut launch_kwargs = serde_json::Map::new();
     launch_kwargs.insert("session_id".into(), Value::String(session_id.clone()));
-    launch_kwargs.insert("env_vars".into(), serde_json::to_value(&final_env).unwrap_or_default());
-    launch_kwargs.insert("volumes".into(), serde_json::to_value(&volumes).unwrap_or_default());
-    launch_kwargs.insert("gpu_config".into(), serde_json::to_value(&gpu_config).unwrap_or_default());
-    launch_kwargs.insert("network".into(), serde_json::to_value(&network).unwrap_or_default());
+    launch_kwargs.insert(
+        "env_vars".into(),
+        serde_json::to_value(&final_env).unwrap_or_default(),
+    );
+    launch_kwargs.insert(
+        "volumes".into(),
+        serde_json::to_value(&volumes).unwrap_or_default(),
+    );
+    launch_kwargs.insert(
+        "gpu_config".into(),
+        serde_json::to_value(&gpu_config).unwrap_or_default(),
+    );
+    launch_kwargs.insert(
+        "network".into(),
+        serde_json::to_value(&network).unwrap_or_default(),
+    );
     launch_kwargs.insert("ephemeral".into(), Value::Bool(is_ephemeral_launch));
     if launch_in_room_mode {
         launch_kwargs.insert("is_collaboration".into(), Value::Bool(true));
@@ -3013,7 +3217,10 @@ pub async fn launch_common(
     // table so a recreate/relaunch (which replays `launch_kwargs`) restores
     // the session's secure mode (ANT-438).
     if let Some(mt) = &master_token {
-        launch_kwargs.insert("master_token".into(), serde_json::to_value(mt).unwrap_or_default());
+        launch_kwargs.insert(
+            "master_token".into(),
+            serde_json::to_value(mt).unwrap_or_default(),
+        );
         if let Some(it) = &initial_tokens {
             launch_kwargs.insert("initial_tokens".into(), it.clone());
         }
@@ -3023,69 +3230,84 @@ pub async fn launch_common(
     // record the launch kwargs + app config (mirrors the Python FakeProvider).
     // The real branch keeps the provider alive so the launch-time capability
     // probe can exec into the container (ANT-438).
-    let (instance_details, launch_digest, probe_provider, wait_env, wait_initial_tokens) =
-        if state.fake_provider.load(std::sync::atomic::Ordering::Relaxed) {
-            let mut rec = serde_json::Map::new();
-            rec.insert("app_config".into(), app_config_dict.clone());
-            rec.insert("launch_kwargs".into(), Value::Object(launch_kwargs.clone()));
-            *state
-                .fake_provider_record
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Value::Object(rec));
-            (
-                LaunchResult {
-                    instance_id: "ctr-1".into(),
-                    ip: "10.0.0.5".into(),
-                    port: 3000,
-                },
-                None,
-                None,
-                Some(std::collections::HashMap::new()),
-                None,
-            )
-        } else {
-            let provider = match DockerProvider::new(app_config_dict.clone()) {
-                // Launch-time pulls (image missing locally) join the same
-                // process-wide pull cap (ANT-668); the provider acquires
-                // the permit inside `pull_image`.
-                Ok(p) => p.with_pull_sem(state.pull_semaphore().await),
-                Err(e) => return Err((StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), e.detail)),
-            };
-            // ANT-654: the readiness wait + capability probe run in a
-            // background task, so the launch response returns as soon as the
-            // container is created and started. The background task gets its
-            // own copies of the env (health-check auth + SUBFOLDER) and the
-            // initial token table.
-            let wait_env = Some(final_env.clone());
-            let wait_initial_tokens = initial_tokens.clone();
-            let result = provider
-                .launch(
-                    &session_id,
-                    final_env,
-                    volumes,
-                    &prefix_map,
-                    gpu_config.clone(),
-                    network,
-                    launch_in_room_mode,
-                    master_token.clone(),
-                    initial_tokens,
-                    is_ephemeral_launch,
-                )
-                .await;
-            let details = match result {
-                Ok(d) => d,
-                Err(e) => {
-                    cleanup_ephemeral(&host_mount_path, &ephemeral_base);
-                    return Err((
-                        StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-                        e.detail,
-                    ));
-                }
-            };
-            // Record the launch digest (best-effort) for out-of-date detection.
-            let digest = provider.get_remote_image_digest(&app.provider_config.base.image).await;
-            (details, digest, Some(provider), wait_env, wait_initial_tokens)
+    let (instance_details, launch_digest, probe_provider, wait_env, wait_initial_tokens) = if state
+        .fake_provider
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        let mut rec = serde_json::Map::new();
+        rec.insert("app_config".into(), app_config_dict.clone());
+        rec.insert("launch_kwargs".into(), Value::Object(launch_kwargs.clone()));
+        *state
+            .fake_provider_record
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Value::Object(rec));
+        (
+            LaunchResult {
+                instance_id: "ctr-1".into(),
+                ip: "10.0.0.5".into(),
+                port: 3000,
+            },
+            None,
+            None,
+            Some(std::collections::HashMap::new()),
+            None,
+        )
+    } else {
+        let provider = match DockerProvider::new(app_config_dict.clone()) {
+            // Launch-time pulls (image missing locally) join the same
+            // process-wide pull cap (ANT-668); the provider acquires
+            // the permit inside `pull_image`.
+            Ok(p) => p.with_pull_sem(state.pull_semaphore().await),
+            Err(e) => {
+                return Err((
+                    StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                    e.detail,
+                ))
+            }
         };
+        // ANT-654: the readiness wait + capability probe run in a
+        // background task, so the launch response returns as soon as the
+        // container is created and started. The background task gets its
+        // own copies of the env (health-check auth + SUBFOLDER) and the
+        // initial token table.
+        let wait_env = Some(final_env.clone());
+        let wait_initial_tokens = initial_tokens.clone();
+        let result = provider
+            .launch(
+                &session_id,
+                final_env,
+                volumes,
+                &prefix_map,
+                gpu_config.clone(),
+                network,
+                launch_in_room_mode,
+                master_token.clone(),
+                initial_tokens,
+                is_ephemeral_launch,
+            )
+            .await;
+        let details = match result {
+            Ok(d) => d,
+            Err(e) => {
+                cleanup_ephemeral(&host_mount_path, &ephemeral_base);
+                return Err((
+                    StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                    e.detail,
+                ));
+            }
+        };
+        // Record the launch digest (best-effort) for out-of-date detection.
+        let digest = provider
+            .get_remote_image_digest(&app.provider_config.base.image)
+            .await;
+        (
+            details,
+            digest,
+            Some(provider),
+            wait_env,
+            wait_initial_tokens,
+        )
+    };
 
     // A launch pulls a missing image on demand; cache the image's metadata so
     // the installed-apps table shows the real image identity without admin
@@ -3158,13 +3380,25 @@ pub async fn launch_common(
     // hook is ready the moment it is created, so it runs the probe
     // synchronously exactly as before.
     if probe_provider.is_none() {
-        apply_selkies_probe(state, None, &mut session, &session_id, &app, launch_in_room_mode).await;
+        apply_selkies_probe(
+            state,
+            None,
+            &mut session,
+            &session_id,
+            &app,
+            launch_in_room_mode,
+        )
+        .await;
         session["ready"] = Value::Bool(true);
     } else {
         session["ready"] = Value::Bool(false);
     }
 
-    state.sessions.write().await.insert(session_id.clone(), session);
+    state
+        .sessions
+        .write()
+        .await
+        .insert(session_id.clone(), session);
     // Handler with an error channel: the session stays in the live map either
     // way (the container is already running and the next session event
     // retries the full replace), but the client is told the session may not
@@ -3188,6 +3422,11 @@ pub async fn launch_common(
         let ephemeral_base_bg = ephemeral_base.clone();
         let subfolder = wait_env.get("SUBFOLDER").cloned().unwrap_or_default();
         let use_vpn_bg = use_vpn;
+        // (ANT-1648) The firewall apply below needs the session identity (the
+        // username selects the stored VPN profile) and the operator's DNS
+        // resolver choice; both are captured here so the task owns them.
+        let username_bg = username.to_string();
+        let dns_resolver_bg = state.settings.byovpn_dns_resolver.trim().to_string();
         tokio::spawn(async move {
             match provider
                 .wait_for_container_ready(
@@ -3205,18 +3444,32 @@ pub async fn launch_common(
                     // The session may have been killed while the wait was in
                     // flight; skip the write-back then (kill already ran its
                     // own cleanup).
-                    let Some(mut s) = state_bg.sessions.read().await.get(&session_id_bg).cloned() else {
+                    let Some(mut s) = state_bg.sessions.read().await.get(&session_id_bg).cloned()
+                    else {
                         return;
                     };
                     s["ip"] = Value::String(ip.clone());
-                    if let Some(reg) = s.get_mut("container_registry").and_then(Value::as_object_mut) {
+                    if let Some(reg) = s
+                        .get_mut("container_registry")
+                        .and_then(Value::as_object_mut)
+                    {
                         for entry in reg.values_mut() {
-                            if entry.get("app_id").and_then(|v| v.as_str()) == Some(application_id_bg.as_str()) {
+                            if entry.get("app_id").and_then(|v| v.as_str())
+                                == Some(application_id_bg.as_str())
+                            {
                                 entry["ip"] = Value::String(ip.clone());
                             }
                         }
                     }
-                    apply_selkies_probe(&state_bg, Some(&provider), &mut s, &session_id_bg, &app_bg, launch_in_room_mode).await;
+                    apply_selkies_probe(
+                        &state_bg,
+                        Some(&provider),
+                        &mut s,
+                        &session_id_bg,
+                        &app_bg,
+                        launch_in_room_mode,
+                    )
+                    .await;
                     // ANT-1214: a freshly launched plain session whose probe
                     // resolved Secure must prove its data plane is serving
                     // before the session is ready — the 2026-11-17 incident
@@ -3235,7 +3488,8 @@ pub async fn launch_common(
                             .map(|(u, p)| {
                                 format!(
                                     "Basic {}",
-                                    base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}"))
+                                    base64::engine::general_purpose::STANDARD
+                                        .encode(format!("{u}:{p}"))
                                 )
                             });
                         let up = crate::selkies_liveness::wait_for_data_plane(
@@ -3285,8 +3539,13 @@ pub async fn launch_common(
                     // and record a failed session (the probe already ran above,
                     // so hand over the detected capability).
                     if use_vpn_bg {
-                        match crate::vpn::bring_up_tunnel(&provider, &instance_id, &session_id_bg)
-                            .await
+                        match crate::vpn::bring_up_tunnel(
+                            &provider,
+                            &instance_id,
+                            &session_id_bg,
+                            Some(dns_resolver_bg.as_str()),
+                        )
+                        .await
                         {
                             Ok(()) => {}
                             Err(e) => {
@@ -3306,6 +3565,39 @@ pub async fn launch_common(
                                 return;
                             }
                         }
+                        // (ANT-1648 1-A) The host-side kill-switch: a full
+                        // ruleset reconcile that includes this session (the
+                        // map may not carry its IP yet — the readiness task
+                        // writes it above — so the spec is handed over).
+                        // Fail-closed like the tunnel itself: a session that
+                        // is ready but unfiltered is a worse state than a
+                        // failed launch, so the container is stopped and the
+                        // failure recorded.
+                        if let Err(e) = crate::vpn_fw::apply_for_vpn_session(
+                            &state_bg,
+                            crate::vpn_fw::VpnSessionSpec {
+                                session_id: session_id_bg.clone(),
+                                username: username_bg.clone(),
+                                container_ip: ip.clone(),
+                            },
+                        )
+                        .await
+                        {
+                            provider.stop(&instance_id).await;
+                            mark_background_launch_failed(
+                                &state_bg,
+                                &session_id_bg,
+                                format!(
+                                    "the session's VPN firewall ruleset could not be applied: {e} — relaunch the session or check the vreckan-fw-helper service"
+                                ),
+                                &host_mount_path_bg,
+                                shared_files_path_bg.as_deref(),
+                                &ephemeral_base_bg,
+                                Some(&s),
+                            )
+                            .await;
+                            return;
+                        }
                     }
                     s["ready"] = Value::Bool(true);
                     s["launch_failed"] = Value::Bool(false);
@@ -3321,9 +3613,7 @@ pub async fn launch_common(
                     if let Err(e) = save_sessions(&state_bg).await {
                         error!("[{session_id_bg}] Failed to persist session after readiness probe: {e}");
                     }
-                    info!(
-                        "[{session_id_bg}] Session ready. Proxying to {ip}:{port}."
-                    );
+                    info!("[{session_id_bg}] Session ready. Proxying to {ip}:{port}.");
                 }
                 Err(e) => {
                     // The wait already stopped the container on timeout; the
@@ -3353,12 +3643,18 @@ pub async fn launch_common(
     );
 
     let session_url = if launch_in_room_mode {
-        format!("/room/{session_id}?access_token={access_token}&token={}", controller_token.clone().unwrap_or_default())
+        format!(
+            "/room/{session_id}?access_token={access_token}&token={}",
+            controller_token.clone().unwrap_or_default()
+        )
     } else {
         owner_session_url(&session_id, &access_token)
     };
 
-    Ok(LaunchResponse { session_url, session_id })
+    Ok(LaunchResponse {
+        session_url,
+        session_id,
+    })
 }
 
 /// Total budget for the launch-time selkies data-plane liveness check
@@ -3409,6 +3705,11 @@ async fn mark_background_launch_failed(
         }
     }
     let mut sessions = state.sessions.write().await;
+    let was_vpn = sessions
+        .get(session_id)
+        .and_then(|s| s.get("use_vpn"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     if let Some(s) = sessions.get_mut(session_id) {
         s["ready"] = Value::Bool(false);
         s["launch_failed"] = Value::Bool(true);
@@ -3426,6 +3727,15 @@ async fn mark_background_launch_failed(
     drop(sessions);
     if let Err(e) = save_sessions(state).await {
         error!("[{session_id}] Failed to persist session after failed readiness wait: {e}");
+    }
+    // (ANT-1648 1-A) A failed VPN launch can leave the kernel ruleset stale:
+    // the failure path stopped the container, and a failed `nft -f` can even
+    // leave a partial table behind. Rebuild around the map — the row is now
+    // `launch_failed` and skipped by the build, so the dead container's rules
+    // go with it. Best effort, VPN sessions only: a non-VPN failure cannot
+    // change the ruleset, and the reconcile connects to the Docker daemon.
+    if was_vpn {
+        crate::vpn_fw::reconcile_vpn_firewall_best_effort(state, "launch failure").await;
     }
 }
 
@@ -3460,7 +3770,11 @@ async fn apply_selkies_probe(
             .unwrap_or(SelkiesProbe::Secure { version: None })
     };
     let secure = probe.is_secure();
-    session["selkies_capability"] = Value::String(if secure { "secure".into() } else { "legacy".into() });
+    session["selkies_capability"] = Value::String(if secure {
+        "secure".into()
+    } else {
+        "legacy".into()
+    });
     // Detected version wins; fall back to the catalog's declared
     // `selkiesVersion` (Phase 0 seed) for visibility.
     let detected = match &probe {
@@ -3477,7 +3791,8 @@ async fn apply_selkies_probe(
             // re-pushed on the next share visit (ANT-305).
             let mut pushed = false;
             for _ in 0..5 {
-                if vreckan_collab::collaboration::push_token_table(state, session_id, session).await {
+                if vreckan_collab::collaboration::push_token_table(state, session_id, session).await
+                {
                     pushed = true;
                     break;
                 }
@@ -3536,12 +3851,11 @@ fn resolve_autostart(
         let suffix = if wayland_mode { "-wayland" } else { "" };
         let cache_path = format!(
             "{}/{}/{}{}",
-            state.settings.autostart_cache_path,
-            app.id,
-            app.provider_config.base.image,
-            suffix
+            state.settings.autostart_cache_path, app.id, app.provider_config.base.image, suffix
         );
-        std::fs::read_to_string(&cache_path).ok().filter(|s| !s.is_empty())
+        std::fs::read_to_string(&cache_path)
+            .ok()
+            .filter(|s| !s.is_empty())
     } else {
         None
     };
@@ -3588,18 +3902,35 @@ fn cleanup_ephemeral(host_mount_path: &Option<String>, ephemeral_base: &str) {
 
 /// Resolve an upload id to its on-disk directory, rejecting anything that
 /// escapes the upload root. Mirrors `_validated_upload_path`.
-pub fn validated_upload_path(settings: &Settings, upload_id: &str) -> Result<String, (StatusCode, String)> {
-    let root = std::fs::canonicalize(&settings.upload_dir)
-        .map_err(|_| (StatusCode::NOT_FOUND, "Upload session not found.".to_string()))?;
-    let path = std::fs::canonicalize(root.join(upload_id))
-        .map_err(|_| (StatusCode::NOT_FOUND, "Upload session not found.".to_string()))?;
+pub fn validated_upload_path(
+    settings: &Settings,
+    upload_id: &str,
+) -> Result<String, (StatusCode, String)> {
+    let root = std::fs::canonicalize(&settings.upload_dir).map_err(|_| {
+        (
+            StatusCode::NOT_FOUND,
+            "Upload session not found.".to_string(),
+        )
+    })?;
+    let path = std::fs::canonicalize(root.join(upload_id)).map_err(|_| {
+        (
+            StatusCode::NOT_FOUND,
+            "Upload session not found.".to_string(),
+        )
+    })?;
     let root_str = root.to_string_lossy().into_owned();
     let path_str = path.to_string_lossy().into_owned();
     if path_str == root_str || !path_str.starts_with(&format!("{root_str}/")) {
-        return Err((StatusCode::NOT_FOUND, "Upload session not found.".to_string()));
+        return Err((
+            StatusCode::NOT_FOUND,
+            "Upload session not found.".to_string(),
+        ));
     }
     if !path.is_dir() {
-        return Err((StatusCode::NOT_FOUND, "Upload session not found.".to_string()));
+        return Err((
+            StatusCode::NOT_FOUND,
+            "Upload session not found.".to_string(),
+        ));
     }
     Ok(path_str)
 }
@@ -3615,20 +3946,34 @@ pub fn reassemble_file(
     for i in 0..total_chunks {
         let chunk_path = format!("{upload_dir}/chunk_{i}");
         if !std::path::Path::new(&chunk_path).exists() {
-            return Err((StatusCode::BAD_REQUEST, format!("Missing chunk {i} for upload.")));
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("Missing chunk {i} for upload."),
+            ));
         }
     }
     let temp_path = format!("{}/{}-{}", settings.upload_dir, upload_id, random_uuid());
-    let mut final_file = std::fs::File::create(&temp_path)
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Failed to reassemble file.".to_string()))?;
+    let mut final_file = std::fs::File::create(&temp_path).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to reassemble file.".to_string(),
+        )
+    })?;
     for i in 0..total_chunks {
         let chunk_path = format!("{upload_dir}/chunk_{i}");
-        let chunk_data = std::fs::read(&chunk_path)
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Failed to reassemble file.".to_string()))?;
+        let chunk_data = std::fs::read(&chunk_path).map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to reassemble file.".to_string(),
+            )
+        })?;
         use std::io::Write;
-        final_file
-            .write_all(&chunk_data)
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Failed to reassemble file.".to_string()))?;
+        final_file.write_all(&chunk_data).map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to reassemble file.".to_string(),
+            )
+        })?;
     }
     let _ = std::fs::remove_dir_all(&upload_dir);
     Ok(temp_path)
@@ -3639,10 +3984,7 @@ pub fn reassemble_file(
 // ---------------------------------------------------------------------------
 
 /// `POST /api/applications` — the list of apps the caller may launch.
-async fn get_applications(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Response {
+async fn get_applications(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let user = match auth::verify_token(&state, &headers).await {
         Ok(u) => u,
         Err(e) => {
@@ -3655,7 +3997,7 @@ async fn get_applications(
                 StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
                 Json(serde_json::json!({ "detail": e.to_string() })),
             )
-                .into_response()
+                .into_response();
         }
     };
     let apps = state.installed_apps.read().await.clone();
@@ -3685,11 +4027,7 @@ async fn get_applications(
 }
 
 /// `POST /api/launch/simple` — launch an app with no extra input.
-async fn launch_simple(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+async fn launch_simple(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     let user = match auth::verify_token(&state, &headers).await {
         Ok(u) => u,
         Err(e) => {
@@ -3702,13 +4040,14 @@ async fn launch_simple(
                 StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
                 Json(serde_json::json!({ "detail": e.to_string() })),
             )
-                .into_response()
+                .into_response();
         }
     };
     let decrypted = match e2ee::decrypt_request_body(&state, &headers, body).await {
         Ok(v) => v,
         Err((s, d)) => {
-            return e2ee::encrypt_response(&state, &headers, s, serde_json::json!({ "detail": d })).await
+            return e2ee::encrypt_response(&state, &headers, s, serde_json::json!({ "detail": d }))
+                .await
         }
     };
     let req: LaunchRequestSimple = match serde_json::from_value(decrypted) {
@@ -3744,17 +4083,23 @@ async fn launch_simple(
     )
     .await
     {
-        Ok(resp) => e2ee::encrypt_response(&state, &headers, StatusCode::OK, serde_json::to_value(&resp).unwrap_or_default()).await,
-        Err((s, d)) => e2ee::encrypt_response(&state, &headers, s, serde_json::json!({ "detail": d })).await,
+        Ok(resp) => {
+            e2ee::encrypt_response(
+                &state,
+                &headers,
+                StatusCode::OK,
+                serde_json::to_value(&resp).unwrap_or_default(),
+            )
+            .await
+        }
+        Err((s, d)) => {
+            e2ee::encrypt_response(&state, &headers, s, serde_json::json!({ "detail": d })).await
+        }
     }
 }
 
 /// `POST /api/launch/url` — launch an app pointed at a URL.
-async fn launch_url(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+async fn launch_url(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     let user = match auth::verify_token(&state, &headers).await {
         Ok(u) => u,
         Err(e) => {
@@ -3767,13 +4112,14 @@ async fn launch_url(
                 StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
                 Json(serde_json::json!({ "detail": e.to_string() })),
             )
-                .into_response()
+                .into_response();
         }
     };
     let decrypted = match e2ee::decrypt_request_body(&state, &headers, body).await {
         Ok(v) => v,
         Err((s, d)) => {
-            return e2ee::encrypt_response(&state, &headers, s, serde_json::json!({ "detail": d })).await
+            return e2ee::encrypt_response(&state, &headers, s, serde_json::json!({ "detail": d }))
+                .await
         }
     };
     let req: LaunchRequestURL = match serde_json::from_value(decrypted) {
@@ -3811,17 +4157,23 @@ async fn launch_url(
     )
     .await
     {
-        Ok(resp) => e2ee::encrypt_response(&state, &headers, StatusCode::OK, serde_json::to_value(&resp).unwrap_or_default()).await,
-        Err((s, d)) => e2ee::encrypt_response(&state, &headers, s, serde_json::json!({ "detail": d })).await,
+        Ok(resp) => {
+            e2ee::encrypt_response(
+                &state,
+                &headers,
+                StatusCode::OK,
+                serde_json::to_value(&resp).unwrap_or_default(),
+            )
+            .await
+        }
+        Err((s, d)) => {
+            e2ee::encrypt_response(&state, &headers, s, serde_json::json!({ "detail": d })).await
+        }
     }
 }
 
 /// `POST /api/launch/file` — launch an app with an uploaded file.
-async fn launch_file(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+async fn launch_file(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     let user = match auth::verify_token(&state, &headers).await {
         Ok(u) => u,
         Err(e) => {
@@ -3834,13 +4186,14 @@ async fn launch_file(
                 StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
                 Json(serde_json::json!({ "detail": e.to_string() })),
             )
-                .into_response()
+                .into_response();
         }
     };
     let decrypted = match e2ee::decrypt_request_body(&state, &headers, body).await {
         Ok(v) => v,
         Err((s, d)) => {
-            return e2ee::encrypt_response(&state, &headers, s, serde_json::json!({ "detail": d })).await
+            return e2ee::encrypt_response(&state, &headers, s, serde_json::json!({ "detail": d }))
+                .await
         }
     };
     let req: LaunchRequestFile = match serde_json::from_value(decrypted) {
@@ -3859,14 +4212,26 @@ async fn launch_file(
     // `launch_common`, which copies it into the shared-files area with a
     // bounded buffer; the temp file is deleted once the launch is recorded.
     // The reassembled file no longer sits in memory (audit finding 15).
-    let (temp_path, safe_filename) = match reassemble_file(&state.settings, &req.upload_id, req.total_chunks) {
-        Ok(path) => {
-            (path, std::path::Path::new(&req.filename).file_name().and_then(|f| f.to_str()).unwrap_or(&req.filename).to_string())
-        }
-        Err((s, d)) => {
-            return e2ee::encrypt_response(&state, &headers, s, serde_json::json!({ "detail": d })).await
-        }
-    };
+    let (temp_path, safe_filename) =
+        match reassemble_file(&state.settings, &req.upload_id, req.total_chunks) {
+            Ok(path) => (
+                path,
+                std::path::Path::new(&req.filename)
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .unwrap_or(&req.filename)
+                    .to_string(),
+            ),
+            Err((s, d)) => {
+                return e2ee::encrypt_response(
+                    &state,
+                    &headers,
+                    s,
+                    serde_json::json!({ "detail": d }),
+                )
+                .await
+            }
+        };
     let launch_result = launch_common(
         &state,
         &req.application_id,
@@ -3876,7 +4241,9 @@ async fn launch_file(
         HashMap::new(),
         req.language.as_deref(),
         req.selected_gpu.as_deref(),
-        Some(LaunchFileSource::Path(std::path::PathBuf::from(temp_path.clone()))),
+        Some(LaunchFileSource::Path(std::path::PathBuf::from(
+            temp_path.clone(),
+        ))),
         Some(safe_filename.as_str()),
         req.open_file_on_launch,
         None,
@@ -3889,8 +4256,18 @@ async fn launch_file(
     .await;
     let _ = std::fs::remove_file(&temp_path);
     match launch_result {
-        Ok(resp) => e2ee::encrypt_response(&state, &headers, StatusCode::OK, serde_json::to_value(&resp).unwrap_or_default()).await,
-        Err((s, d)) => e2ee::encrypt_response(&state, &headers, s, serde_json::json!({ "detail": d })).await,
+        Ok(resp) => {
+            e2ee::encrypt_response(
+                &state,
+                &headers,
+                StatusCode::OK,
+                serde_json::to_value(&resp).unwrap_or_default(),
+            )
+            .await
+        }
+        Err((s, d)) => {
+            e2ee::encrypt_response(&state, &headers, s, serde_json::json!({ "detail": d })).await
+        }
     }
 }
 
@@ -3913,11 +4290,16 @@ async fn launch_file_path(
                 StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
                 Json(serde_json::json!({ "detail": e.to_string() })),
             )
-                .into_response()
+                .into_response();
         }
     };
     // Persistent storage is required for this endpoint.
-    if !user.effective_settings.get("persistent_storage").and_then(|v| v.as_bool()).unwrap_or(false) {
+    if !user
+        .effective_settings
+        .get("persistent_storage")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
         return e2ee::encrypt_response(
             &state,
             &headers,
@@ -3929,7 +4311,8 @@ async fn launch_file_path(
     let decrypted = match e2ee::decrypt_request_body(&state, &headers, body).await {
         Ok(v) => v,
         Err((s, d)) => {
-            return e2ee::encrypt_response(&state, &headers, s, serde_json::json!({ "detail": d })).await
+            return e2ee::encrypt_response(&state, &headers, s, serde_json::json!({ "detail": d }))
+                .await
         }
     };
     let req: LaunchRequestFilePath = match serde_json::from_value(decrypted) {
@@ -3956,7 +4339,10 @@ async fn launch_file_path(
         }
     }
     let username = user.record.username.clone();
-    let shared_files_path = format!("{}/{}/_vreckan_shared_files", state.settings.storage_path, username);
+    let shared_files_path = format!(
+        "{}/{}/_vreckan_shared_files",
+        state.settings.storage_path, username
+    );
     let safe_filename = std::path::Path::new(&req.filename)
         .file_name()
         .and_then(|f| f.to_str())
@@ -3999,17 +4385,24 @@ async fn launch_file_path(
     )
     .await
     {
-        Ok(resp) => e2ee::encrypt_response(&state, &headers, StatusCode::OK, serde_json::to_value(&resp).unwrap_or_default()).await,
-        Err((s, d)) => e2ee::encrypt_response(&state, &headers, s, serde_json::json!({ "detail": d })).await,
+        Ok(resp) => {
+            e2ee::encrypt_response(
+                &state,
+                &headers,
+                StatusCode::OK,
+                serde_json::to_value(&resp).unwrap_or_default(),
+            )
+            .await
+        }
+        Err((s, d)) => {
+            e2ee::encrypt_response(&state, &headers, s, serde_json::json!({ "detail": d })).await
+        }
     }
 }
 
 /// `POST /api/admin/status` — system stats, GPUs, and the caller's effective
 /// settings/permissions.
-async fn admin_status(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Response {
+async fn admin_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let user = match auth::verify_token(&state, &headers).await {
         Ok(u) => u,
         Err(e) => {
@@ -4022,7 +4415,7 @@ async fn admin_status(
                 StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
                 Json(serde_json::json!({ "detail": e.to_string() })),
             )
-                .into_response()
+                .into_response();
         }
     };
     let stats = get_system_stats(&state.settings);
@@ -4052,9 +4445,10 @@ async fn admin_status(
             resp_obj.insert(k.clone(), v.clone());
         }
     }
-    if let Ok(Some(row)) = entities::app_setting::Entity::find_by_id("global_default_gpu".to_string())
-        .one(&state.db.conn)
-        .await
+    if let Ok(Some(row)) =
+        entities::app_setting::Entity::find_by_id("global_default_gpu".to_string())
+            .one(&state.db.conn)
+            .await
     {
         response["global_default_gpu"] = serde_json::json!(row.value);
     }
@@ -4079,7 +4473,7 @@ async fn get_app_icon(
                 StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
                 Json(serde_json::json!({ "detail": e.to_string() })),
             )
-                .into_response()
+                .into_response();
         }
     };
     let _ = &user;
@@ -4169,7 +4563,11 @@ pub async fn session_out_of_date(state: &AppState, session_data: &Value) -> bool
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    !local_digests.iter().any(|d| d.as_str().map(|s| s.contains(&launch_digest)).unwrap_or(false))
+    !local_digests.iter().any(|d| {
+        d.as_str()
+            .map(|s| s.contains(&launch_digest))
+            .unwrap_or(false)
+    })
 }
 
 /// Stop a session's container(s) and clean up ephemeral storage. Mirrors
@@ -4211,13 +4609,23 @@ pub async fn stop_session(state: &AppState, session_id: &str) -> Result<(), sea_
     // Remove the staged BYOVPN wg0.conf for this session (ANT-850). Best effort
     // and a no-op when the session never opted into a VPN (no staged file), so
     // the owner-only secret-store file does not outlive the session.
-    if session_data.get("use_vpn").and_then(|v| v.as_bool()).unwrap_or(false) {
+    let was_vpn = session_data
+        .get("use_vpn")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if was_vpn {
         crate::vpn::cleanup_session_conf(&state.settings, session_id);
     }
     save_sessions(state).await?;
-    info!(
-        "[{session_id}] Session stopped; containers are torn down in the background."
-    );
+    // (ANT-1648 1-A) The session is already out of the map (above), so
+    // rebuilding the ruleset now drops exactly its container's rules. Best
+    // effort: boot, restore, and the next launch/stop reconcile the full map
+    // anyway. Only VPN stops need it — a non-VPN stop cannot change the
+    // ruleset, and the reconcile connects to the Docker daemon.
+    if was_vpn {
+        crate::vpn_fw::reconcile_vpn_firewall_best_effort(state, "session stop").await;
+    }
+    info!("[{session_id}] Session stopped; containers are torn down in the background.");
 
     // Since ANT-654 the slow part (Docker stop with its 5 s grace period +
     // removal, ephemeral directory cleanup) runs in a background task, so
@@ -4242,7 +4650,8 @@ pub async fn stop_session(state: &AppState, session_id: &str) -> Result<(), sea_
     let session_id_bg = session_id.to_string();
     tokio::spawn(async move {
         for (app_id, container_info) in registry_map.iter() {
-            let Some(instance_id) = container_info.get("instance_id").and_then(|v| v.as_str()) else {
+            let Some(instance_id) = container_info.get("instance_id").and_then(|v| v.as_str())
+            else {
                 continue;
             };
             // The stop path only needs the daemon connection, so fall back to
@@ -4307,7 +4716,8 @@ pub async fn reap_ephemeral_sessions(state: &AppState) {
             .cloned()
             .unwrap_or_else(|| serde_json::json!({}));
         for (app_id, container_info) in registry.as_object().cloned().unwrap_or_default() {
-            let Some(instance_id) = container_info.get("instance_id").and_then(|v| v.as_str()) else {
+            let Some(instance_id) = container_info.get("instance_id").and_then(|v| v.as_str())
+            else {
                 continue;
             };
             let provider = match container_info.get("app_config") {
@@ -4427,7 +4837,10 @@ pub async fn recreate_session(
         let provider = match DockerProvider::new(app_config.clone()) {
             Ok(p) => p,
             Err(e) => {
-                warn!("[{session_id}] Failed to recreate container for app '{app_id}': {}", e.detail);
+                warn!(
+                    "[{session_id}] Failed to recreate container for app '{app_id}': {}",
+                    e.detail
+                );
                 continue;
             }
         };
@@ -4494,7 +4907,10 @@ pub async fn recreate_session(
             .await
         {
             Ok(details) => {
-                if let Some(reg_obj) = session_data.get_mut("container_registry").and_then(|r| r.as_object_mut()) {
+                if let Some(reg_obj) = session_data
+                    .get_mut("container_registry")
+                    .and_then(|r| r.as_object_mut())
+                {
                     if let Some(ci) = reg_obj.get_mut(app_id) {
                         ci["instance_id"] = serde_json::json!(details.instance_id);
                         ci["ip"] = serde_json::json!(details.ip);
@@ -4522,7 +4938,10 @@ pub async fn recreate_session(
                 });
             }
             Err(e) => {
-                warn!("[{session_id}] Failed to recreate container for app '{app_id}': {}", e.detail);
+                warn!(
+                    "[{session_id}] Failed to recreate container for app '{app_id}': {}",
+                    e.detail
+                );
             }
         }
     }
@@ -4635,9 +5054,7 @@ pub async fn recreate_session(
                     )
                     .await
                 {
-                    Ok(ip)
-                        if Some(w.app_id.as_str()) == primary_app_id_bg.as_deref() =>
-                    {
+                    Ok(ip) if Some(w.app_id.as_str()) == primary_app_id_bg.as_deref() => {
                         primary_ip = Some(ip);
                     }
                     Ok(_) => {}
@@ -4654,8 +5071,13 @@ pub async fn recreate_session(
             };
             if let Some(ip) = &primary_ip {
                 s["ip"] = Value::String(ip.clone());
-                if let Some(reg) = s.get_mut("container_registry").and_then(Value::as_object_mut) {
-                    if let Some(entry) = reg.get_mut(primary_app_id_bg.as_deref().unwrap_or_default()) {
+                if let Some(reg) = s
+                    .get_mut("container_registry")
+                    .and_then(Value::as_object_mut)
+                {
+                    if let Some(entry) =
+                        reg.get_mut(primary_app_id_bg.as_deref().unwrap_or_default())
+                    {
                         entry["ip"] = Value::String(ip.clone());
                     }
                 }
@@ -4669,7 +5091,15 @@ pub async fn recreate_session(
                     .iter()
                     .find(|w| primary_app_id_bg.as_deref() == Some(w.app_id.as_str()));
                 if let (Some(w), Some(app)) = (primary_wait, &app_for_probe) {
-                    apply_selkies_probe(&state_bg, Some(&w.provider), &mut s, &session_id_bg, app, is_room).await;
+                    apply_selkies_probe(
+                        &state_bg,
+                        Some(&w.provider),
+                        &mut s,
+                        &session_id_bg,
+                        app,
+                        is_room,
+                    )
+                    .await;
                 }
                 // (ANT-1598) Establish the in-container WireGuard tunnel for a
                 // VPN session. The recreated container was launched with the
@@ -4682,8 +5112,38 @@ pub async fn recreate_session(
                     use_vpn_bg,
                     primary_app_id_bg.as_deref(),
                     &pending_waits,
+                    Some(state_bg.settings.byovpn_dns_resolver.trim()),
                 )
                 .await;
+                // (ANT-1648 1-A) The recreated container has a new IP, so the
+                // ruleset is rebuilt around it — the spec overrides the stale
+                // map row in `build_desired_rules`. Fail closed exactly like
+                // the gate: on error the recreated containers are stopped and
+                // the failure is recorded as `launch_error`.
+                let mut vpn_failed = vpn_failed;
+                if vpn_failed.is_none() && use_vpn_bg {
+                    if let Err(e) = crate::vpn_fw::apply_for_vpn_session(
+                        &state_bg,
+                        crate::vpn_fw::VpnSessionSpec {
+                            session_id: session_id_bg.clone(),
+                            username: s
+                                .get("username")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            container_ip: primary_ip.clone().unwrap_or_default(),
+                        },
+                    )
+                    .await
+                    {
+                        for w in &pending_waits {
+                            w.provider.stop(&w.instance_id).await;
+                        }
+                        vpn_failed = Some(format!(
+                            "the session's VPN firewall ruleset could not be applied: {e} — relaunch the session or check the vreckan-fw-helper service"
+                        ));
+                    }
+                }
                 if let Some(detail) = vpn_failed {
                     s["ready"] = Value::Bool(false);
                     s["launch_failed"] = Value::Bool(true);
@@ -4702,6 +5162,13 @@ pub async fn recreate_session(
                     }
                 }
             }
+            // (ANT-1648 1-A) Did this VPN recreate fail (readiness wait, VPN
+            // gate, or ruleset apply)? The failed row is `launch_failed` and
+            // skipped by the ruleset build — see the reconcile below.
+            let recreate_vpn_failed = use_vpn_bg
+                && s.get("launch_failed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
             let mut sessions = state_bg.sessions.write().await;
             if sessions.contains_key(&session_id_bg) {
                 sessions.insert(session_id_bg.clone(), s);
@@ -4711,6 +5178,16 @@ pub async fn recreate_session(
             // session event retries the full replace (audit finding 1).
             if let Err(e) = save_sessions(&state_bg).await {
                 error!("[{session_id_bg}] Failed to persist session after recreate probe: {e}");
+            }
+            // (ANT-1648 1-A) A failed VPN recreate leaves the *old* container's
+            // rules in the kernel (the new container never got one, and the old
+            // container is stopped). Rebuild around the map — the failed row is
+            // `launch_failed` and skipped by the build — so the dead IP's rules
+            // do not poison the next session that gets the address. Best
+            // effort, VPN failures only.
+            if recreate_vpn_failed {
+                crate::vpn_fw::reconcile_vpn_firewall_best_effort(&state_bg, "recreate failure")
+                    .await;
             }
         });
     }
@@ -4745,11 +5222,18 @@ struct RecreateWait {
 /// today; the gate fails closed anyway so a future refactor of that guard
 /// cannot silently reintroduce the bypass. Pinned by
 /// `vpn_recreate_gate_fails_closed_without_primary_wait`.
+///
+/// The host-side kill-switch (ANT-1648) is *not* the gate's business: the
+/// caller rebuilds the ruleset around the recreated container right after a
+/// passing gate, with the same fail-closed treatment (stop + record). The
+/// gate only threads the operator's DNS resolver through to the tunnel
+/// bring-up.
 async fn vpn_recreate_gate(
     session_id: &str,
     use_vpn: bool,
     primary_app_id: Option<&str>,
     pending_waits: &[RecreateWait],
+    dns_resolver: Option<&str>,
 ) -> Option<String> {
     if !use_vpn {
         return None;
@@ -4773,7 +5257,7 @@ async fn vpn_recreate_gate(
                 .to_string(),
         );
     };
-    match crate::vpn::bring_up_tunnel(&w.provider, &w.instance_id, session_id).await {
+    match crate::vpn::bring_up_tunnel(&w.provider, &w.instance_id, session_id, dns_resolver).await {
         Ok(()) => None,
         Err(e) => {
             w.provider.stop(&w.instance_id).await;
@@ -4799,10 +5283,7 @@ async fn vpn_recreate_gate(
 /// or a persisted participant entry); the UI hides the other rows and the
 /// app-card Join affordance follows this flag. `session_url` carries the
 /// caller's own token and is populated only for their own sessions.
-async fn get_my_sessions(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Response {
+async fn get_my_sessions(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let user = match auth::verify_token(&state, &headers).await {
         Ok(u) => u,
         Err(e) => {
@@ -4815,7 +5296,7 @@ async fn get_my_sessions(
                 StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
                 Json(serde_json::json!({ "detail": e.to_string() })),
             )
-                .into_response()
+                .into_response();
         }
     };
     let username = user.record.username.clone();
@@ -4891,9 +5372,20 @@ async fn get_my_sessions(
         user_sessions.push(ActiveSessionInfo {
             session_id: sid.clone(),
             app_id: app_id.to_string(),
-            app_name: s_data.get("app_name").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-            app_logo: s_data.get("app_logo").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-            created_at: s_data.get("created_at").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            app_name: s_data
+                .get("app_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            app_logo: s_data
+                .get("app_logo")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            created_at: s_data
+                .get("created_at")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
             session_url,
             launch_context: if reveal_context {
                 s_data.get("launch_context").cloned()
@@ -4902,7 +5394,10 @@ async fn get_my_sessions(
             },
             is_collaboration,
             name: if reveal_context {
-                s_data.get("name").and_then(|v| v.as_str()).map(|s| s.to_string())
+                s_data
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
             } else {
                 None
             },
@@ -4942,7 +5437,11 @@ async fn get_my_sessions(
             },
         });
     }
-    user_sessions.sort_by(|a, b| b.created_at.partial_cmp(&a.created_at).unwrap_or(std::cmp::Ordering::Equal));
+    user_sessions.sort_by(|a, b| {
+        b.created_at
+            .partial_cmp(&a.created_at)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     let value = serde_json::to_value(&user_sessions).unwrap_or_default();
     e2ee::encrypt_response(&state, &headers, StatusCode::OK, value).await
 }
@@ -4965,7 +5464,7 @@ async fn get_session_status(
                 StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
                 Json(serde_json::json!({ "detail": e.to_string() })),
             )
-                .into_response()
+                .into_response();
         }
     };
     let session_data = state.sessions.read().await.get(&session_id).cloned();
@@ -4978,7 +5477,8 @@ async fn get_session_status(
         )
         .await;
     };
-    if session_data.get("username").and_then(|v| v.as_str()) != Some(user.record.username.as_str()) {
+    if session_data.get("username").and_then(|v| v.as_str()) != Some(user.record.username.as_str())
+    {
         return e2ee::encrypt_response(
             &state,
             &headers,
@@ -5050,8 +5550,14 @@ async fn get_session_status(
 /// The live upstream health probe behind `get_session_status`: GET the
 /// session's root route and classify the answer. Returns `(ready, detail)`.
 async fn probe_upstream(session_data: &serde_json::Value) -> (bool, String) {
-    let ip = session_data.get("ip").and_then(|v| v.as_str()).map(|s| s.to_string());
-    let port = session_data.get("port").and_then(|v| v.as_i64()).map(|p| p as u16);
+    let ip = session_data
+        .get("ip")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let port = session_data
+        .get("port")
+        .and_then(|v| v.as_i64())
+        .map(|p| p as u16);
     match (ip, port) {
         (Some(ip), Some(port)) => {
             let url = format!("http://{ip}:{port}/");
@@ -5096,7 +5602,7 @@ async fn stop_my_session(
                 StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
                 Json(serde_json::json!({ "detail": e.to_string() })),
             )
-                .into_response()
+                .into_response();
         }
     };
     // F4-followup (ANT-444 / ANT-471): the stop route authenticated with the
@@ -5124,7 +5630,8 @@ async fn stop_my_session(
         )
         .await;
     };
-    if session_data.get("username").and_then(|v| v.as_str()) != Some(user.record.username.as_str()) {
+    if session_data.get("username").and_then(|v| v.as_str()) != Some(user.record.username.as_str())
+    {
         return e2ee::encrypt_response(
             &state,
             &headers,
@@ -5146,7 +5653,13 @@ async fn stop_my_session(
         )
         .await;
     }
-    e2ee::encrypt_response(&state, &headers, StatusCode::NO_CONTENT, serde_json::json!({})).await
+    e2ee::encrypt_response(
+        &state,
+        &headers,
+        StatusCode::NO_CONTENT,
+        serde_json::json!({}),
+    )
+    .await
 }
 
 /// `POST /api/sessions/{session_id}/recreate` — recreate the session's
@@ -5169,7 +5682,7 @@ async fn recreate_my_session(
                 StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
                 Json(serde_json::json!({ "detail": e.to_string() })),
             )
-                .into_response()
+                .into_response();
         }
     };
     // F4-followup (ANT-444 / ANT-471): the recreate route authenticated with the
@@ -5197,7 +5710,8 @@ async fn recreate_my_session(
         )
         .await;
     };
-    if session_data.get("username").and_then(|v| v.as_str()) != Some(user.record.username.as_str()) {
+    if session_data.get("username").and_then(|v| v.as_str()) != Some(user.record.username.as_str())
+    {
         return e2ee::encrypt_response(
             &state,
             &headers,
@@ -5228,7 +5742,9 @@ async fn recreate_my_session(
             let value = serde_json::json!({ "session_id": session_id, "session_url": session_url });
             e2ee::encrypt_response(&state, &headers, StatusCode::OK, value).await
         }
-        Err((s, d)) => e2ee::encrypt_response(&state, &headers, s, serde_json::json!({ "detail": d })).await,
+        Err((s, d)) => {
+            e2ee::encrypt_response(&state, &headers, s, serde_json::json!({ "detail": d })).await
+        }
     }
 }
 
@@ -5261,7 +5777,7 @@ async fn join_my_session(
                 StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
                 Json(serde_json::json!({ "detail": e.to_string() })),
             )
-                .into_response()
+                .into_response();
         }
     };
     // F4 (ANT-444 / ANT-469): the web client authenticates with the HttpOnly
@@ -5348,13 +5864,15 @@ async fn join_my_session(
             });
             e2ee::encrypt_response(&state, &headers, StatusCode::OK, value).await
         }
-        None => e2ee::encrypt_response(
-            &state,
-            &headers,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            serde_json::json!({ "detail": "Failed to join the session." }),
-        )
-        .await,
+        None => {
+            e2ee::encrypt_response(
+                &state,
+                &headers,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "detail": "Failed to join the session." }),
+            )
+            .await
+        }
     }
 }
 
@@ -5378,13 +5896,14 @@ async fn send_file_to_session(
                 StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
                 Json(serde_json::json!({ "detail": e.to_string() })),
             )
-                .into_response()
+                .into_response();
         }
     };
     let decrypted = match e2ee::decrypt_request_body(&state, &headers, body).await {
         Ok(v) => v,
         Err((s, d)) => {
-            return e2ee::encrypt_response(&state, &headers, s, serde_json::json!({ "detail": d })).await
+            return e2ee::encrypt_response(&state, &headers, s, serde_json::json!({ "detail": d }))
+                .await
         }
     };
     let req: SendFileToSessionRequest = match serde_json::from_value(decrypted) {
@@ -5409,7 +5928,8 @@ async fn send_file_to_session(
         )
         .await;
     };
-    if session_data.get("username").and_then(|v| v.as_str()) != Some(user.record.username.as_str()) {
+    if session_data.get("username").and_then(|v| v.as_str()) != Some(user.record.username.as_str())
+    {
         return e2ee::encrypt_response(
             &state,
             &headers,
@@ -5430,7 +5950,8 @@ async fn send_file_to_session(
     let reassembled = match reassemble_file(&state.settings, &req.upload_id, req.total_chunks) {
         Ok(p) => p,
         Err((s, d)) => {
-            return e2ee::encrypt_response(&state, &headers, s, serde_json::json!({ "detail": d })).await
+            return e2ee::encrypt_response(&state, &headers, s, serde_json::json!({ "detail": d }))
+                .await
         }
     };
     let safe_filename = std::path::Path::new(&req.filename)
@@ -5494,12 +6015,15 @@ pub fn catalog_router() -> Router<AppState> {
         .route("/sessions/{session_id}", delete(stop_my_session))
         .route("/sessions/{session_id}/recreate", post(recreate_my_session))
         .route("/sessions/{session_id}/join", post(join_my_session))
-        .route("/sessions/{session_id}/send_file", post(send_file_to_session))
+        .route(
+            "/sessions/{session_id}/send_file",
+            post(send_file_to_session),
+        )
         // BYOVPN (ANT-850): the caller's own WireGuard tunnel config. Merged here
         // so every mount point of `catalog_router` (the admin app + the test
         // harnesses) exposes `/api/vpn` with no extra wiring.
         .merge(crate::vpn::vpn_router())
-    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -5609,16 +6133,18 @@ mod tests {
         // no readiness wait for the primary app must NOT pass the gate — the
         // pre-fix code returned `None` here and the session was marked `ready`
         // without a tunnel (the C1 policy-bypass shape).
-        let detail = vpn_recreate_gate("sess-1", true, Some("app-firefox"), &[])
+        let detail = vpn_recreate_gate("sess-1", true, Some("app-firefox"), &[], None)
             .await
             .expect("empty pending_waits must fail closed (F1)");
         assert!(detail.contains("relaunch"), "{detail}");
         assert!(
-            vpn_recreate_gate("sess-1", true, None, &[]).await.is_some(),
+            vpn_recreate_gate("sess-1", true, None, &[], None)
+                .await
+                .is_some(),
             "missing primary_app_id must fail closed (F1)"
         );
         assert!(
-            vpn_recreate_gate("sess-1", false, Some("app-firefox"), &[])
+            vpn_recreate_gate("sess-1", false, Some("app-firefox"), &[], None)
                 .await
                 .is_none(),
             "non-VPN sessions must not be gated"
@@ -5893,7 +6419,10 @@ mod tests {
         apply_pull_progress_event(&mut prog, &serde_json::json!({ "status": "Pulling" }));
         assert_eq!(prog["percentage"], Value::Null);
 
-        apply_pull_progress_event(&mut prog, &serde_json::json!({ "id": "sha256:aaa", "status": "Waiting" }));
+        apply_pull_progress_event(
+            &mut prog,
+            &serde_json::json!({ "id": "sha256:aaa", "status": "Waiting" }),
+        );
         apply_pull_progress_event(
             &mut prog,
             &serde_json::json!({ "id": "sha256:aaa", "status": "Downloading",
@@ -5916,13 +6445,19 @@ mod tests {
             &serde_json::json!({ "id": "sha256:aaa", "status": "Download complete",
                                  "progressDetail": { "current": 100, "total": 100 } }),
         );
-        apply_pull_progress_event(&mut prog, &serde_json::json!({ "id": "sha256:aaa", "status": "Pull complete" }));
+        apply_pull_progress_event(
+            &mut prog,
+            &serde_json::json!({ "id": "sha256:aaa", "status": "Pull complete" }),
+        );
         apply_pull_progress_event(
             &mut prog,
             &serde_json::json!({ "id": "sha256:bbb", "status": "Download complete",
                                  "progressDetail": { "current": 200, "total": 200 } }),
         );
-        apply_pull_progress_event(&mut prog, &serde_json::json!({ "id": "sha256:bbb", "status": "Pull complete" }));
+        apply_pull_progress_event(
+            &mut prog,
+            &serde_json::json!({ "id": "sha256:bbb", "status": "Pull complete" }),
+        );
         assert_eq!(prog["percentage"], serde_json::json!(100.0));
         assert_eq!(prog["status"], "Pull complete");
         // The internal per-layer map is tracked under a `_`-prefixed key so
@@ -5952,9 +6487,18 @@ mod tests {
         // the aggregate percentage must stay null (the UI shows an
         // indeterminate indicator instead of a frozen 0%).
         let mut prog = fresh_pull_progress();
-        apply_pull_progress_event(&mut prog, &serde_json::json!({ "id": "sha256:ccc", "status": "Waiting" }));
-        apply_pull_progress_event(&mut prog, &serde_json::json!({ "id": "sha256:ccc", "status": "Verifying Checksum" }));
-        apply_pull_progress_event(&mut prog, &serde_json::json!({ "id": "sha256:ccc", "status": "Pull complete" }));
+        apply_pull_progress_event(
+            &mut prog,
+            &serde_json::json!({ "id": "sha256:ccc", "status": "Waiting" }),
+        );
+        apply_pull_progress_event(
+            &mut prog,
+            &serde_json::json!({ "id": "sha256:ccc", "status": "Verifying Checksum" }),
+        );
+        apply_pull_progress_event(
+            &mut prog,
+            &serde_json::json!({ "id": "sha256:ccc", "status": "Pull complete" }),
+        );
         assert_eq!(prog["percentage"], Value::Null);
         assert_eq!(prog["total"], serde_json::json!(0));
         assert!(prog["_layers"].get("sha256:ccc").is_some());
@@ -6018,7 +6562,10 @@ mod tests {
         .await
         .unwrap();
         db.init().await.unwrap();
-        (dir, AppState::new(vreckan_core::settings::Settings::from_env(), db))
+        (
+            dir,
+            AppState::new(vreckan_core::settings::Settings::from_env(), db),
+        )
     }
 
     fn minimal_app(id: &str) -> vreckan_core::shared::InstalledApp {
@@ -6059,20 +6606,34 @@ mod tests {
         }
         // The in-memory map is empty: a successful save would delete both
         // rows; the failed one must leave them in place.
-        state.db.fail_writes.store(true, std::sync::atomic::Ordering::Relaxed);
+        state
+            .db
+            .fail_writes
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let err = save_installed_apps(&state).await.unwrap_err();
         assert!(err.to_string().contains("simulated write failure"));
-        state.db.fail_writes.store(false, std::sync::atomic::Ordering::Relaxed);
+        state
+            .db
+            .fail_writes
+            .store(false, std::sync::atomic::Ordering::Relaxed);
 
         assert_eq!(
-            entities::installed_app::Entity::find().all(conn).await.unwrap().len(),
+            entities::installed_app::Entity::find()
+                .all(conn)
+                .await
+                .unwrap()
+                .len(),
             2,
             "failed save must not drop rows"
         );
 
         save_installed_apps(&state).await.unwrap();
         assert_eq!(
-            entities::installed_app::Entity::find().all(conn).await.unwrap().len(),
+            entities::installed_app::Entity::find()
+                .all(conn)
+                .await
+                .unwrap()
+                .len(),
             0,
             "the converged save applies the (empty) map"
         );
@@ -6097,10 +6658,16 @@ mod tests {
             .await
             .insert("mem-app".to_string(), minimal_app("mem-app"));
 
-        state.db.fail_reads.store(true, std::sync::atomic::Ordering::Relaxed);
+        state
+            .db
+            .fail_reads
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let err = load_installed_apps(&state).await.unwrap_err();
         assert!(err.to_string().contains("simulated read failure"));
-        state.db.fail_reads.store(false, std::sync::atomic::Ordering::Relaxed);
+        state
+            .db
+            .fail_reads
+            .store(false, std::sync::atomic::Ordering::Relaxed);
 
         let map = state.installed_apps.read().await.clone();
         assert_eq!(map.len(), 1, "failed load must not replace the map");
@@ -6133,13 +6700,23 @@ mod tests {
                 url: "https://example.com/store-a.yml".to_string(),
             });
 
-        state.db.fail_writes.store(true, std::sync::atomic::Ordering::Relaxed);
+        state
+            .db
+            .fail_writes
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let err = save_app_stores(&state).await.unwrap_err();
         assert!(err.to_string().contains("simulated write failure"));
-        state.db.fail_writes.store(false, std::sync::atomic::Ordering::Relaxed);
+        state
+            .db
+            .fail_writes
+            .store(false, std::sync::atomic::Ordering::Relaxed);
 
         assert_eq!(
-            entities::app_store::Entity::find().all(conn).await.unwrap().len(),
+            entities::app_store::Entity::find()
+                .all(conn)
+                .await
+                .unwrap()
+                .len(),
             2,
             "failed save must not drop rows"
         );
@@ -6163,15 +6740,25 @@ mod tests {
         .exec(&state.db.conn)
         .await
         .unwrap();
-        state.app_stores.write().await.push(vreckan_core::shared::AppStore {
-            name: "mem-store".to_string(),
-            url: "https://example.com/mem.yml".to_string(),
-        });
+        state
+            .app_stores
+            .write()
+            .await
+            .push(vreckan_core::shared::AppStore {
+                name: "mem-store".to_string(),
+                url: "https://example.com/mem.yml".to_string(),
+            });
 
-        state.db.fail_reads.store(true, std::sync::atomic::Ordering::Relaxed);
+        state
+            .db
+            .fail_reads
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let err = load_app_stores(&state).await.unwrap_err();
         assert!(err.to_string().contains("simulated read failure"));
-        state.db.fail_reads.store(false, std::sync::atomic::Ordering::Relaxed);
+        state
+            .db
+            .fail_reads
+            .store(false, std::sync::atomic::Ordering::Relaxed);
 
         let stores = state.app_stores.read().await.clone();
         assert_eq!(stores.len(), 1, "failed load must not replace the list");
@@ -6217,12 +6804,21 @@ mod tests {
 
         let map = state.sessions.read().await.clone();
         assert_eq!(map.len(), 3, "merged map: {map:?}");
-        assert_eq!(map["live-1"]["source"], "live", "no-signal live entry must win");
-        assert_eq!(map["restored-only"]["source"], "restored", "restored-only must resurrect");
+        assert_eq!(
+            map["live-1"]["source"], "live",
+            "no-signal live entry must win"
+        );
+        assert_eq!(
+            map["restored-only"]["source"], "restored",
+            "restored-only must resurrect"
+        );
         assert_eq!(map["live-only"]["source"], "live", "live-only must be kept");
 
         // The merged map is persisted (a restart would reload it).
-        let rows = entities::session_record::Entity::find().all(conn).await.unwrap();
+        let rows = entities::session_record::Entity::find()
+            .all(conn)
+            .await
+            .unwrap();
         let table: std::collections::HashMap<_, _> =
             rows.into_iter().map(|r| (r.session_id, r.data)).collect();
         assert_eq!(table["live-1"]["source"], "live");
@@ -6251,12 +6847,11 @@ mod tests {
             eprintln!("skipping reconcile_verified_dead test: no Docker daemon");
             return;
         };
-        use std::collections::HashMap;
         use bollard::query_parameters::{
-            CreateContainerOptions, CreateImageOptions, ListImagesOptions,
-            RemoveContainerOptions,
+            CreateContainerOptions, CreateImageOptions, ListImagesOptions, RemoveContainerOptions,
         };
         use futures_util::StreamExt;
+        use std::collections::HashMap;
 
         // Make sure the probe image is present; skip the test rather than
         // fail when the registry is unreachable.
@@ -6296,13 +6891,12 @@ mod tests {
         }
 
         async fn start_sleep(client: &Docker) -> Option<String> {
-            let body: bollard::models::ContainerCreateBody = serde_json::from_value(
-                serde_json::json!({
+            let body: bollard::models::ContainerCreateBody =
+                serde_json::from_value(serde_json::json!({
                     "Image": "python:3.12-slim",
                     "Cmd": ["python", "-c", "import time; time.sleep(3600)"]
-                }),
-            )
-            .ok()?;
+                }))
+                .ok()?;
             client
                 .create_container(
                     Some(CreateContainerOptions {
@@ -6475,7 +7069,10 @@ mod tests {
             std::time::Duration::from_secs(SELKIES_LIVENESS_BUDGET_SECS),
         )
         .await;
-        assert!(up.is_none(), "the recorded hook must fail the liveness gate");
+        assert!(
+            up.is_none(),
+            "the recorded hook must fail the liveness gate"
+        );
         let detail = format!(
             "the session's desktop service (selkies) is not serving: the WebSocket liveness check failed after {SELKIES_LIVENESS_BUDGET_SECS}s (upstream 404/502) — relaunch the session or check the container logs"
         );
@@ -6531,20 +7128,16 @@ mod tests {
     async fn wait_timeout_failure_keeps_pre_probe_capability_state() {
         let (dir, state) = fresh_state("wait-timeout-capability").await;
         let session_id = "s-wait-timeout";
-        state
-            .sessions
-            .write()
-            .await
-            .insert(
-                session_id.to_string(),
-                serde_json::json!({
-                    "instance_id": "ctr-1",
-                    "ip": "10.0.0.5",
-                    "port": 3000,
-                    "username": "u1",
-                    "ready": false,
-                }),
-            );
+        state.sessions.write().await.insert(
+            session_id.to_string(),
+            serde_json::json!({
+                "instance_id": "ctr-1",
+                "ip": "10.0.0.5",
+                "port": 3000,
+                "username": "u1",
+                "ready": false,
+            }),
+        );
 
         mark_background_launch_failed(
             &state,
@@ -6567,7 +7160,9 @@ mod tests {
         assert_eq!(row["ready"], false);
         assert_eq!(row["launch_failed"], true);
         assert!(
-            row.get("selkies_capability").map(Value::is_null).unwrap_or(true),
+            row.get("selkies_capability")
+                .map(Value::is_null)
+                .unwrap_or(true),
             "no probe ran before this failure: the capability must stay unset"
         );
 
@@ -6578,7 +7173,12 @@ mod tests {
             .unwrap()
             .expect("the failure record must be persisted");
         assert_eq!(persisted.data["launch_failed"], true);
-        assert!(persisted.data.get("selkies_capability").map(Value::is_null).unwrap_or(true));
+        assert!(persisted
+            .data
+            .get("selkies_capability")
+            .map(Value::is_null)
+            .unwrap_or(true));
 
         let _ = std::fs::remove_dir_all(&dir);
-    }}
+    }
+}

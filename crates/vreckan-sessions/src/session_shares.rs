@@ -199,6 +199,7 @@ pub async fn save_session_shares(state: &AppState) -> Result<(), sea_orm::DbErr>
         entities::session_share::Entity::insert(am).exec(&txn).await?;
     }
     if state.db.fail_writes.load(std::sync::atomic::Ordering::Relaxed) {
+        let _ = txn.rollback().await;
         return Err(vreckan_core::db::Db::simulated_write_failure());
     }
     txn.commit().await?;
