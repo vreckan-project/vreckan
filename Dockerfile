@@ -73,11 +73,14 @@ FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f0
 # resolution path, the libzstd1 line's precedent. Verified locally on
 # the pinned base: this layer resolves all three to 3.5.10-1~deb13u1
 # (trixie's apt-get upgrade treats package args as advisory, so it
-# also sweeps other pending point updates — libc6 et al.). Known
-# residual (out of scope, follow-up): any future Debian security
-# update re-stales the layer until the cache is busted again; a
-# periodic cache-bust or scheduled image rebuild would close that
-# class.
+# also sweeps other pending point updates — libc6 et al.). The
+# "future Debian security update" residual this block carried is
+# closed (ANT-1703): the RUNTIME_CACHEBUST arg below is echoed into
+# this RUN, pinning the per-build value into the layer's cache key,
+# and the nightly (vreckan-workflow scan-rust.yml) rebuilds on a
+# weekly window even with no source movement — the layer re-resolves
+# against trixie-security on every build and, at worst, weekly,
+# with no manual cache intervention.
 # The libc packages join the explicit-upgrade line (CVE-2026-136270,
 # ANT-1675) — the "future Debian security update" residual above,
 # recurring: glibc's unsanitized OUTPUT_CHARSET handling (HIGH,
@@ -91,7 +94,21 @@ FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f0
 # string (forced cache miss) + the explicit upgrade. Verified locally
 # on the pinned base: the layer resolves libc6/libc-bin to
 # 2.41-12+deb13u6 from trixie-security, with no dep conflicts.
-RUN apt-get update -y && \
+# ANT-1703: per-build runtime cache-bust. CI passes a unique value
+# per build (build-test: <sha>, nightly: nightly-<TS>, release:
+# release-<TAG>); the echo pins it into this RUN's cache key, so
+# every build re-resolves the runtime packages against
+# trixie-security instead of riding a stale BuildKit-cached layer
+# (the 12-04/12-09 class). BuildKit's forward invalidation cascades
+# the bust into the second runtime RUN below (verified on the
+# pinned base, docker 29: same-value rebuilds stay fully CACHED and
+# produce the identical image; a changed value re-runs both RUNs),
+# so the whole runtime apt surface refreshes per build. Local
+# builds without --build-arg keep the stable default: no cache
+# churn.
+ARG RUNTIME_CACHEBUST=none
+RUN echo "runtime-cachebust=${RUNTIME_CACHEBUST}" && \
+    apt-get update -y && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       ca-certificates \
       libssl3t64 \
