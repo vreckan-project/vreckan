@@ -9,6 +9,17 @@ is committed normally in `vreckan`. The changelog is the authoritative
 record of what shipped in each release — see
 [`docs/release.md`](./docs/release.md) for the conventions.
 
+## 2026-12-10 — v0.13.12: per-build runtime cache-bust arg closes the stale-apt-layer residual class (ANT-1703)
+
+- **The Dockerfile gained a per-build runtime cache-bust `ARG`** (PR #362;
+  cut as v0.13.12 via the per-push bump, PR #363): every release build
+  now invalidates the runtime stage's apt-upgrade layer, closing the
+  stale-apt-layer residual class at its root — the class the ANT-1603
+  note (v0.13.6, below) predicted and that ANT-1675 (v0.13.11, the
+  2026-12-09 entry) hit for a second time. Dockerfile/CI-only: no
+  runtime behavior change — the same binary name, the same API surface,
+  the same `VRECKAN_*` environment variables; operator-transparent.
+
 ## 2026-12-09 — base-image bump + no app-source changes since v0.13.10
 
 - **The build base advanced to the 2026-12-09 bake**
@@ -46,7 +57,90 @@ record of what shipped in each release — see
   occurrence of the residual class the ANT-1603 note predicted, fixed
   in the PR #344 shape (command-string change + explicit upgrade, no
   allowlist). It rides this release via the source gate's re-cut of
-  the bump PR after the base re-point landed.
+    the bump PR after the base re-point landed.
+
+## 2026-12-08 — v0.13.10: BYOVPN host-enforced egress kill-switch + sudo revocation (ANT-1648), file-manager zero-homedirs UI fix (ANT-1666)
+
+- **Opted-in BYOVPN sessions now get host-enforced, tunnel-only egress**
+  (PR #349 / ANT-1648): the server applies a per-session nftables
+  allowlist on the host — an opted-in container may reach only its
+  WireGuard endpoint's UDP port and the configured DNS resolver — and a
+  sudoers drop-in (the `vreckan-sudo` mod) revokes the app user's
+  passwordless sudo inside the container, so a compromised app can no
+  longer widen its own egress or tear `wg0` down to undo enforcement.
+  Two new environment-only settings (no admin-UI field):
+  `VRECKAN_BYOVPN_FIREWALL_ENABLED` (default `true`; set to `false` only
+  to debug connectivity — it removes the filter, it does not widen the
+  tunnel) and `VRECKAN_BYOVPN_DNS_RESOLVER` (the resolver IP rewritten
+  into the container's resolv.conf at tunnel start; empty keeps the
+  Docker embedded resolver, whose queries are relayed by dockerd from
+  the host network namespace and bypass the kill-switch — the documented
+  residual leak).
+- **The file manager handles zero-home-dir users gracefully** (PR #354 /
+  ANT-1666): empty-state rendering and guarded controls instead of
+  controls that acted on nothing.
+- **The public site's BYOVPN stub ships** with the enforcement qualifier
+  and aligned visibility note (PR #358 / ANT-1672).
+- **Internal:** explicit transaction rollback on the simulated-write-
+  failure (`fail_writes`) test-hook paths, making lock release
+  synchronous and deterministic under CI load; test-hook-only —
+  production behavior unchanged. DNS backup flap safety and
+  compose-structure fixes ride along in the ANT-1648 follow-up commit.
+- Docs: post-implementation kill-switch posture, sudo revocation, and
+  version freshness documented in the BYOVPN reference (ANT-1648).
+
+## 2026-12-08 — v0.13.9: BYOVPN tunnel-lifetime monitoring, bounded recovery, staleness alerting (ANT-1645)
+
+- **Ready VPN sessions are now monitored for tunnel lifetime** (PR #356 /
+  ANT-1645): a background job probes `wg show wg0` inside ready sessions;
+  a session whose last handshake is older than the staleness threshold is
+  flagged VPN-degraded, bounded tunnel recovery restarts it, and staleness
+  events are alerted. Two new admin-editable settings, re-read every tick
+  (no restart needed; worst-case detection ≈ interval + threshold):
+  `VRECKAN_VPN_TUNNEL_MONITOR_INTERVAL_SECONDS` (default `60`, clamped to
+  a 10-second floor) and `VRECKAN_VPN_TUNNEL_STALE_SECONDS` (default
+  `180`, clamped to a 30-second floor; must exceed the interval to be
+  meaningful).
+- **UI:** tall modal cards now scroll and keep their actions reachable —
+  modal-overflow containment (PR #352 / ANT-1665).
+- **CI:** the PR pipeline validates the docker-compose structure
+  (PR #350 / ANT-1654).
+- **Docs:** the BYOVPN reference is hardened — full-tunnel nuance, tool
+  requirements, s6 softening, pre-tunnel egress (PR #348 / ANT-1646) —
+  and tunnel-lifetime monitoring is documented (ANT-1645).
+
+## 2026-12-08 — v0.13.8: serde_json 1.0.154 → 1.0.157 — RUSTSEC-2026-0649 + RUSTSEC-2026-0650 (ANT-1643)
+
+- **Dependency fix:** serde_json 1.0.154 → 1.0.157 (PR #347 / ANT-1643),
+  clearing RUSTSEC-2026-0649 (RawValue validation) and RUSTSEC-2026-0650
+  (parse stack overflow). No behavior change — operator-transparent. The
+  patched version also refreshes the base image's warm crates.io cache
+  via the 2026-12-09 re-bake noted below.
+
+## 2026-12-05 — v0.13.7: BYOVPN in-container tunnel bring-up — server-run, handshake-verified, fail-closed (ANT-1598)
+
+- **Opted-in sessions now actually get a working WireGuard tunnel** (PR
+  #343 / ANT-1598): the app image sideloads a `vreckan-wg` docker-mod
+  that installs `wireguard-tools` at boot and runs `wg-quick up wg0`
+  itself, with handshake verification; bring-up is server-run and
+  **fail-closed** — a tunnel that fails to come up fails the launch with
+  a loud message instead of silently dropping to direct egress.
+  Follow-up hardening in the same release: the fail-closed recreate
+  gate, launch-failure cleanup, and bring-up tests (ANT-1598).
+- **Workflow/docs:** the Gitea bump branch is deleted at the GitHub
+  delete site (PR #342 / ANT-1597); the weekly docs sweep landed the
+  BYOVPN reference, changelog-accuracy, and getting-started corrections
+  (PR #341 / ANT-1590).
+
+## 2026-12-04 — v0.13.6: Docker-image OpenSSL package-cache fix (ANT-1603)
+
+- **The runtime image's OpenSSL packages are upgraded and the BuildKit
+  apt-layer cache is busted** (PR #344 / ANT-1603): a stale package
+  cache had been shipping pre-fix OpenSSL packages into the runtime
+  image. Image-level fix — operator-transparent, no configuration
+  changes. This was the first occurrence of the stale-apt-layer
+  residual class; see the 2026-12-09 entry (ANT-1675, second
+  occurrence) and v0.13.12 above (the permanent cache-bust fix).
 
 ## 2026-12-03 — base-image bump + no app-source changes since v0.13.4
 

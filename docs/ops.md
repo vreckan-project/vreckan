@@ -391,7 +391,7 @@ The Gitea runner that executes `build-test-rust.yml` / Release needs:
 ## 4. Database
 
 All durable configuration (users, groups, roles, apps, templates, sessions,
-tokens, shares, settings) lives in one of **14 tables**; tables are created
+tokens, shares, settings) lives in one of **15 tables**; tables are created
 and missing columns migrated idempotently on every start (SeaORM
 schema-sync, mirroring the Python `init_db` + `migrate_db` pair).
 

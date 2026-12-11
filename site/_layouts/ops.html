@@ -199,7 +199,7 @@ docker run --rm -it -v "$PWD/src:/app/src" vreckan:build \
   {% if page.section == 'database' or page.section == nil %}
   <section id="database">
     <h2>4. Database</h2>
-    <p>All durable configuration (users, groups, roles, apps, templates, sessions, tokens, shares, settings) lives in one of <strong>14 tables</strong>; tables are created and missing columns migrated idempotently on every start (SeaORM schema-sync, mirroring the Python <code>init_db</code> + <code>migrate_db</code> pair).</p>
+    <p>All durable configuration (users, groups, roles, apps, templates, sessions, tokens, shares, settings) lives in one of <strong>15 tables</strong>; tables are created and missing columns migrated idempotently on every start (SeaORM schema-sync, mirroring the Python <code>init_db</code> + <code>migrate_db</code> pair).</p>
     <p>Backends are selected with <code>VRECKAN_DB_BACKEND</code>:</p>
     <table>
       <thead>
