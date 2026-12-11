@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
-# Test suite for the ANT-1710 settle/confirm merge-readiness guard in
-# .github/workflows/gitea-mirror-trigger.yml (the bump-and-tag job's
-# force-push -> merge race, v0.13.12 incident 2026-12-10).
+# Test suite for the ANT-1710 settle/confirm merge-readiness guard
+# (scripts/wait-mergeable-guard.sh, sourced by the bump-and-tag job's
+# "Bump patch version + push" step in
+# .github/workflows/gitea-mirror-trigger.yml — the force-push -> merge
+# race, v0.13.12 incident 2026-12-10).
 #
 # The workflow step's shell is extracted from the YAML itself (indent-based
 # block-scalar extraction, the two ${{ }} expressions substituted, no YAML
 # parser needed), split at the `rc=0` main-flow marker so only the function
 # definitions load, and driven with a fake clock (date/sleep), a fake git,
-# and a scenario-driven fake curl. Every case runs the PRODUCTION code
-# extracted from the workflow file — a regression in the guard fails here.
+# and a scenario-driven fake curl. The extracted step sources the guard
+# script through its production source line (GITHUB_WORKSPACE points at
+# the repo root), so every case runs the PRODUCTION code — a regression in
+# the guard or in the step's wiring to it fails here.
 #
 # Cases:
 #   t-happy                  confirm: head matches, checks green, CLEAN
@@ -131,21 +135,27 @@ print(f"extracted {len(body)} run-block lines, {len(fn_lines)} function-section 
 PYEOF
 [ -s "$WORK/funcs.sh" ] || die "function section extraction produced an empty file"
 
-# The extracted section must still carry the guard's pieces (a workflow
-# regression that drops them fails the suite here, loudly).
-for fn in wait_for_checks confirm_merge_ready wait_for_mergeable try_push; do
-  grep -q "^${fn}()" "$WORK/funcs.sh" || die "workflow regression: $fn() missing from the extracted step"
+# The extracted section must still wire the guard in and keep its own
+# pieces; the guard script must carry the moved pieces (a regression on
+# either side fails the suite here, loudly).
+GUARD="$REPO_ROOT/scripts/wait-mergeable-guard.sh"
+[ -f "$GUARD" ] || die "guard script missing: scripts/wait-mergeable-guard.sh"
+grep -q '^try_push()' "$WORK/funcs.sh" || die "workflow regression: try_push() missing from the extracted step"
+grep -q 'wait-mergeable-guard\.sh' "$WORK/funcs.sh" || die "workflow regression: the extracted step does not source scripts/wait-mergeable-guard.sh"
+for fn in wait_for_checks confirm_merge_ready wait_for_mergeable; do
+  grep -q "^${fn}()" "$GUARD" || die "guard regression: $fn() missing from scripts/wait-mergeable-guard.sh"
 done
 for v in SETTLE_SECONDS UNSTABLE_STREAK_LIMIT MERGE_MAX_ATTEMPTS MERGE_RETRY_BACKOFF CONFIRM_RETRY_BUDGET; do
-  grep -q "^${v}=" "$WORK/funcs.sh" || die "workflow regression: $v missing from the extracted step"
+  grep -q "^${v}=" "$GUARD" || die "guard regression: $v missing from scripts/wait-mergeable-guard.sh"
 done
+grep -q '^REQUIRED_CHECKS=(' "$GUARD" || die "guard regression: REQUIRED_CHECKS missing from scripts/wait-mergeable-guard.sh"
 
 # Build a statuses fixture from the workflow's own REQUIRED_CHECKS so the
 # fixture tracks the ruleset list. $1 = output file, $2 = success|failure|missing.
 build_statuses() {
   local out="$1" state="$2" ctxs
-  ctxs=$(sed -n 's/^REQUIRED_CHECKS=(\(.*\))$/\1/p' "$WORK/funcs.sh" | head -n 1)
-  [ -n "$ctxs" ] || die "could not parse REQUIRED_CHECKS from the extracted step"
+  ctxs=$(sed -n 's/^REQUIRED_CHECKS=(\(.*\))$/\1/p' "$GUARD" | head -n 1)
+  [ -n "$ctxs" ] || die "could not parse REQUIRED_CHECKS from scripts/wait-mergeable-guard.sh"
   if [ "$state" = "missing" ]; then
     printf '{"statuses":[]}\n' > "$out"
     return 0
@@ -393,6 +403,7 @@ RUNEOF
     T0="$T0" PR_NUM="$PR_NUM" STUB_VERSION="$STUB_VERSION" \
     STAGED_SHA="$STAGED_SHA" OLD_SHA="$OLD_SHA" \
     GITHUB_REPOSITORY="vreckan-project/vreckan" GITHUB_SHA="$STAGED_SHA" \
+    GITHUB_WORKSPACE="$REPO_ROOT" \
     GH_TOKEN="mock-app-token" PR_TOKEN="mock-pat-token" \
     MOCK_PRELUDE="$WORK/prelude.sh" FUNCS_FILE="$WORK/funcs.sh" \
     bash "$dir/run.sh" > "$dir/mock/output" 2>&1
@@ -420,10 +431,10 @@ check_elapsed_le() { check "elapsed <= $2s (got $(elapsed_of "$1")s)" "$([ "$(el
 check_counter() { check "$2 == $3 (got $(cat "$WORK/$1/mock/$2" 2>/dev/null || echo missing))" "$([ "$(cat "$WORK/$1/mock/$2" 2>/dev/null)" = "$3" ] && echo 1 || echo 0)"; }
 check_counter_ge() { check "$2 >= $3 (got $(cat "$WORK/$1/mock/$2" 2>/dev/null || echo missing))" "$([ "$(cat "$WORK/$1/mock/$2" 2>/dev/null || echo 0)" -ge "$3" ] && echo 1 || echo 0)"; }
 
-SETTLE=$(sed -n 's/^SETTLE_SECONDS=//p' "$WORK/funcs.sh" | head -n 1)
-STREAK=$(sed -n 's/^UNSTABLE_STREAK_LIMIT=//p' "$WORK/funcs.sh" | head -n 1)
-MAXATT=$(sed -n 's/^MERGE_MAX_ATTEMPTS=//p' "$WORK/funcs.sh" | head -n 1)
-[ -n "$SETTLE" ] && [ -n "$STREAK" ] && [ -n "$MAXATT" ] || die "constant extraction failed"
+SETTLE=$(sed -n 's/^SETTLE_SECONDS=//p' "$GUARD" | head -n 1)
+STREAK=$(sed -n 's/^UNSTABLE_STREAK_LIMIT=//p' "$GUARD" | head -n 1)
+MAXATT=$(sed -n 's/^MERGE_MAX_ATTEMPTS=//p' "$GUARD" | head -n 1)
+[ -n "$SETTLE" ] && [ -n "$STREAK" ] && [ -n "$MAXATT" ] || die "constant extraction failed from scripts/wait-mergeable-guard.sh"
 
 # -- t-happy: the clean confirm path really settles (re-reads) before 0.
 run_scenario t-happy 0
