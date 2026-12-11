@@ -2943,12 +2943,10 @@ pub async fn launch_common(
 
     // --- Build the volume mounts -------------------------------------------
     let prefix_map = state.path_prefix_map.read().await.clone();
-    let mut home_bind_source: Option<String> = None;
     if let Some(hmp) = &host_mount_path {
         // The host (bind source) path must be absolute for Docker; resolve any
         // relative path against the CWD (mirrors Python's `os.path.abspath`).
         let translated = abspath(&translate_path_to_host(&prefix_map, hmp));
-        home_bind_source = Some(translated.clone());
         volumes.insert(
             translated,
             VolumeSpec {
@@ -2975,9 +2973,20 @@ pub async fn launch_common(
         // stop and `vreckan_ephemeral/<uuid>/Desktop/files` survives as
         // residue. Creating it here (server-owned) leaves the runtime nothing
         // to auto-create, so the whole staging tree reclaims cleanly.
+        //
+        // Stage it at the SERVER-side path, not the translated (daemon-side)
+        // bind source. `create_dir_all` runs in the server's namespace, and
+        // the prefix map is derived from the self-container's own mounts, so
+        // the server-side path is exactly what maps through the server bind
+        // onto the host directory the daemon mounts. The translated host path
+        // is unreachable from inside the server container, so staging there
+        // drops the skeleton in the container's own filesystem and leaves the
+        // daemon to auto-create the real destination root:root — the residue
+        // this fix exists to prevent. This also keeps the skeleton on the same
+        // path `cleanup_ephemeral` later removes.
         if is_ephemeral_launch {
-            if let Some(home_src) = &home_bind_source {
-                std::fs::create_dir_all(format!("{home_src}/Desktop/files")).ok();
+            if let Some(hmp) = host_mount_path.as_deref() {
+                std::fs::create_dir_all(format!("{hmp}/Desktop/files")).ok();
             }
         }
         // Write the uploaded file into the shared-files area, optionally open it.
