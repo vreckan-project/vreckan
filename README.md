@@ -53,7 +53,7 @@ The interaction between the web client and the server follows a secure and orche
 *   **Session Proxy:** Live application traffic is reverse-proxied by the server, so application containers are never directly exposed to the internet.
 *   **Share-session links:** A session owner can hand a running session — plain or room — to a recipient with no Vreckan account: **full** links let them drive the app, **view-only** links let them watch; each link carries its own file capabilities (browse / download / upload), an optional password, an optional expiry, and per-link revocation, and each visit mints its own per-visit token, so revoking a link strips every token it ever issued (v0.8.0).
 *   **Containerized Application Backend:** Uses Docker as the provider to run applications in isolated, sandboxed environments.
-*   **BYOVPN (bring-your-own VPN, ANT-850):** Users supply their own WireGuard tunnel from the VPN panel (paste or upload a `.conf`); the private key stays in the server's secret store — never in the DB or the API — and is delivered to opted-in sessions as a root-only, read-only file mount that the app image's boot mod brings up (`wg-quick up wg0`). Launches fail closed (loud 400) when the VPN is not fully configured.
+*   **BYOVPN (bring-your-own VPN, ANT-850):** Users supply their own WireGuard tunnel from the VPN panel (paste or upload a `.conf`); the private key stays in the server's secret store — never in the DB or the API — and is delivered to opted-in sessions as a read-only file mount (mode `0400`, owned by the server user) that the app image's boot mod brings up (`wg-quick up wg0`). Launches fail closed (loud 400) when the VPN is not fully configured; since v0.13.9 the server monitors tunnel lifetime (handshake-staleness detection, bounded recovery, staleness alerting), and since v0.13.10 it enforces tunnel-only egress at the host level (a per-session nftables allowlist — the kill-switch) and revokes the app user's passwordless sudo inside the container.
 *   **Role-Based Access Control (RBAC):** A clear distinction between Admins (full system control) and Users (can only launch and manage their own sessions).
 *   **Database-backed configuration:** Users, groups, apps, sessions, tokens, and shares live in a database (SQLite by default; PostgreSQL and MySQL supported), so there are no config files to manage by hand.
 *   **ACME certificates:** Optional automatic issuance and renewal of real TLS certificates via a built-in ACME client (Let's Encrypt, ZeroSSL, or Google; DNS-01 via eleven providers or HTTP-01), configurable from the admin UI.
@@ -84,7 +84,7 @@ docker compose up -d
 (The `docker-compose.yml` also carries a `build:` fallback, so without the
 explicit pull a fresh clone would build the image from source; the pull
 keeps the quickstart on the pre-built image. Versioned tags such as
-`v0.13.5` are published alongside `latest` if you want to pin.)
+`v0.13.12` are published alongside `latest` if you want to pin.)
 
 * This runs the server with TLS on port 443 by default, a persistent `vreckan-data`
 bind mount, Docker-socket access for the app containers, and DRI/GPU device
@@ -118,7 +118,7 @@ The Vreckan server is configured entirely through `VRECKAN_*` environment variab
 ### Database
 
 Backends are selected with `VRECKAN_DB_BACKEND` (SQLite is the default; the
-same 14-table schema is created and migrated idempotently on every start).
+same 15-table schema is created and migrated idempotently on every start).
 
 | Environment Variable | Description | Default Value |
 | --- | --- | --- |
@@ -171,6 +171,17 @@ All persistent data lives under the data root (`VRECKAN_DATA_ROOT`, default `/da
 | `VRECKAN_PUID` | Default User ID to run containers as. The server's own process also runs as UID/GID 1000 (non-root since v0.6.1), so server-created and container-owned files under `/data` share ownership. | `1000` |
 | `VRECKAN_PGID` | Default Group ID to run containers as. | `1000` |
 | `VRECKAN_BYOVPN_SECRETS_DIR` | Owner-only directory (created `0700`) holding per-user BYOVPN WireGuard private keys (each written `0600` — the key never reaches the DB or the API) and the staged per-session `wg0.conf` files (written `0400`, mounted read-only into the container). Part of the enumerated config backup only while inside the data root. | `/data/secrets/byovpn` |
+
+### BYOVPN (bring-your-own VPN)
+
+Tunnel kill-switch and tunnel-lifetime monitoring knobs (ANT-1645/ANT-1648). The private key itself is never configured here — it lives in the per-user secret store under `VRECKAN_BYOVPN_SECRETS_DIR` above.
+
+| Environment Variable | Description | Default Value |
+| --- | --- | --- |
+| `VRECKAN_BYOVPN_FIREWALL_ENABLED` | Host-side nftables kill-switch for BYOVPN sessions (v0.13.10): an opted-in container may only reach its WireGuard endpoint's UDP port and the configured DNS resolver. Set to `false` only to debug connectivity — it removes the filter, it does not widen the tunnel. Environment-only (no admin-UI field). | `true` |
+| `VRECKAN_BYOVPN_DNS_RESOLVER` | IP address of the DNS resolver BYOVPN containers should use — the container's resolv.conf is rewritten to it at tunnel start. Empty keeps the Docker embedded resolver, whose queries are relayed by dockerd from the host network namespace and bypass the kill-switch (the documented residual leak). Environment-only (no admin-UI field). | *(empty)* |
+| `VRECKAN_VPN_TUNNEL_MONITOR_INTERVAL_SECONDS` | How often the background job probes `wg show wg0` inside ready VPN sessions for handshake staleness (seconds, clamped to a 10-second floor). Admin-editable; re-read every tick, so edits apply without a restart (v0.13.9). | `60` |
+| `VRECKAN_VPN_TUNNEL_STALE_SECONDS` | A VPN session's last WireGuard handshake older than this many seconds (clamped to a 30-second floor) flags the session VPN-degraded and starts bounded tunnel recovery; must exceed the monitor interval to be meaningful. Admin-editable; re-read every tick (v0.13.9). | `180` |
 
 ### Authentication & sessions
 
