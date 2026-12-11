@@ -122,7 +122,11 @@
 #        VRECKAN commit statuses the main-protection ruleset requires on
 #        every commit pushed to main — a fresh bot commit has none yet, so
 #        a direct push is rejected, GH013), wait for those statuses to go
-#        green, then push to main. That push re-runs this job; the new
+#        green, then land it via the PR merge. The merge decision is
+#        never a single merge-state read: the ANT-1710 settle/confirm
+#        guard re-verifies the staged head, the per-SHA checks, and a
+#        stable CLEAN window before merging (the v0.13.12 race,
+#        2026-12-10). That push re-runs this job; the new
 #        version's tag does not exist, so its run takes the tag path and the
 #        release is cut. The loop terminates — at most one bot commit per
 #        push. On a non-fast-forward push (main moved under the run), the
@@ -1033,11 +1037,14 @@ jobs:
           # hour), so the app token keeps its job (git push -> tag) and
           # the PAT handles the PR API.
           PR_AUTH=(-H "Authorization: Bearer $PR_TOKEN" -H "Accept: application/vnd.github+json")
-          # The contexts the main-protection ruleset requires as commit
-          # statuses (Gitea posts them on whatever commit it builds — for
-          # a PR, the head). CodeQL + code quality are NOT statuses; they
-          # surface in the PR merge state, which is what we poll.
-          REQUIRED_CHECKS=("VRECKAN: Smoke (Rust)" "VRECKAN: Test (Rust)" "VRECKAN: Scan (Rust)" "VRECKAN: i18n Parity (Rust)")
+          # The settle/confirm merge-readiness guard (ANT-1710 — the
+          # v0.13.12 force-push→merge race, 2026-12-10) lives in
+          # scripts/wait-mergeable-guard.sh: REQUIRED_CHECKS, the settle
+          # constants, wait_for_checks, confirm_merge_ready, and
+          # wait_for_mergeable. Source it into this shell — its functions
+          # read the caller's API/AUTH/PR_AUTH and GITHUB_REPOSITORY at
+          # call time; the full incident documentation is in its header.
+          . "${GITHUB_WORKSPACE}/scripts/wait-mergeable-guard.sh"
           git config user.name "vreckan-ci[bot]"
           git config user.email "bot@vreckanproject.com"
           # Notes range base = the commit the existing tag points at.
@@ -1061,98 +1068,6 @@ jobs:
             git log --no-merges --reverse --format='- %s' "$1".."${GITHUB_SHA}"
           }
           NOTES="$(compose_notes "$TAG_COMMIT")"
-          # Poll the head commit's combined status until every required
-          # VRECKAN check is green. Failure/error states fail fast (the
-          # Gitea run linked from the status has the log). The Gitea build
-          # dispatched by the PR run posts these; observed wall time is
-          # ~4 min warm and up to ~50 min when the shared runner is
-          # starved, so the budget is generous.
-          wait_for_checks() {
-            local sha="$1" deadline=$(( $(date +%s) + 3600 )) state ctx ok
-            echo "Waiting for the required checks on ${sha:0:8} (posted by the Gitea build for PR #${PR_NUM:-?})"
-            while :; do
-              ok=0
-              for ctx in "${REQUIRED_CHECKS[@]}"; do
-                state=$(curl -sS --max-time 30 "${AUTH[@]}" \
-                  "${API}/commits/${sha}/status" \
-                  | jq -r --arg c "$ctx" '[.statuses[]? | select(.context == $c) | .state] | first // "expected"')
-                case "$state" in
-                  success) ok=$((ok+1)) ;;
-                  failure|error)
-                    echo "ERROR: required check '$ctx' reported $state on ${sha:0:8} — the Gitea run linked from the status has the log" >&2
-                    return 1 ;;
-                esac
-              done
-              if [ "$ok" = "${#REQUIRED_CHECKS[@]}" ]; then
-                echo "All ${#REQUIRED_CHECKS[@]} required checks green on ${sha:0:8}"
-                return 0
-              fi
-              if [ "$(date +%s)" -ge "$deadline" ]; then
-                echo "ERROR: timed out (60m) waiting for required checks on ${sha:0:8} — if the Gitea build ran but never posted, re-dispatch build-test-rust.yml with branch=${BUMP_BRANCH} sha=${sha}, then re-run this job" >&2
-                return 1
-              fi
-              sleep 30
-            done
-          }
-          # Wait for the PR to become mergeable. The merge state is GitHub's
-          # verdict on the WHOLE ruleset (required statuses + CodeQL +
-          # code quality), so it is the single correct gate:
-          #   CLEAN  -> merge
-          #   BEHIND -> main moved under us (or a conflicting bump landed
-          #           and DIRTY-conflicted on the version files) -> the
-          #           caller re-derives from the new tip and re-stages
-          #   UNSTABLE -> a required check failed -> fail the job
-          #   BLOCKED/other -> checks still running -> keep waiting
-          wait_for_mergeable() {
-            local pr="$1" deadline=$(( $(date +%s) + 3600 )) state last="" code errs=0 gerr detail owner name gql_query body
-            owner="${GITHUB_REPOSITORY%%/*}"
-            name="${GITHUB_REPOSITORY##*/}"
-            # GraphQL, not REST: the REST /pulls/{n} merge_state_status
-            # field is null in this environment even for a mergeable PR
-            # (verified against a full-scope PAT and an explicit
-            # X-GitHub-Api-Version); GraphQL mergeStateStatus reliably
-            # returns CLEAN/BEHIND/DIRTY/UNSTABLE/BLOCKED (ANT-1050).
-            gql_query="query{repository(owner:\"${owner}\",name:\"${name}\"){pullRequest(number:${pr}){mergeStateStatus}}}"
-            while :; do
-              body=$(jq -n --arg q "$gql_query" '{query: $q}')
-              code=$(curl -sS --max-time 30 -o /tmp/pr-state.json -w '%{http_code}' \
-                "${PR_AUTH[@]}" -X POST -H "Content-Type: application/json" \
-                -d "$body" "https://api.github.com/graphql" || echo 000)
-              state=$(jq -r '.data.repository.pullRequest.mergeStateStatus // empty' /tmp/pr-state.json 2>/dev/null)
-              gerr=$(jq -r '.errors[0].message // empty' /tmp/pr-state.json 2>/dev/null)
-              if [ -z "$state" ] || [ "$state" = "null" ] || [ -n "$gerr" ]; then
-                # A transient API hiccup must not kill the wait: log it,
-                # keep polling, give up only after 10 straight bad answers.
-                errs=$((errs+1))
-                detail="HTTP ${code}"
-                [ -n "$gerr" ] && detail="${detail}, graphql: ${gerr}"
-                [ -n "$state" ] && [ "$state" != "null" ] && detail="${detail}, mergeStateStatus='${state}'"
-                echo "WARN: PR #${pr} merge-state fetch bad (${detail}, streak ${errs})" >&2
-                if [ "$errs" -ge 10 ]; then
-                  echo "ERROR: PR #${pr} merge state unreadable 10 polls in a row (last HTTP ${code}) — re-run this job to continue waiting" >&2
-                  return 1
-                fi
-              else
-                errs=0
-              fi
-              if [ "$state" != "$last" ]; then
-                echo "PR #${pr} merge state: ${state}"
-                last="$state"
-              fi
-              case "$state" in
-                CLEAN) echo "PR #${pr} is mergeable — every ruleset check is green"; return 0 ;;
-                BEHIND|DIRTY) return 3 ;;
-                UNSTABLE)
-                  echo "ERROR: PR #${pr} is unstable — a required check (VRECKAN/CodeQL/code quality) failed; the run logs have the detail" >&2
-                  return 1 ;;
-              esac
-              if [ "$(date +%s)" -ge "$deadline" ]; then
-                echo "ERROR: timed out (60m) waiting for PR #${pr} to become mergeable (last state: ${state}) — re-run this job to continue waiting" >&2
-                return 1
-              fi
-              sleep 30
-            done
-          }
           try_push() {
             local new
             new=$(./scripts/bump-version.sh patch)
@@ -1226,7 +1141,7 @@ jobs:
             fi
             echo "Bump PR #${PR_NUM} open — waiting for it to become mergeable, then merging"
             local wrc=0
-            wait_for_mergeable "$PR_NUM" || wrc=$?
+            wait_for_mergeable "$PR_NUM" "$BUMP_SHA" || wrc=$?
             if [ "$wrc" = "3" ]; then
               echo "PR #${PR_NUM} is behind/dirty — main moved (or a conflicting bump landed), re-deriving from the new tip" >&2
               return 3
@@ -1234,21 +1149,39 @@ jobs:
             if [ "$wrc" != "0" ]; then
               return "$wrc"
             fi
-            local mcode
-            mcode=$(curl -sS --max-time 60 -o /tmp/merge-resp.json -w '%{http_code}' \
-              -X PUT "${PR_AUTH[@]}" -H "Content-Type: application/json" \
-              -d '{"merge_method":"merge"}' "${API}/pulls/${PR_NUM}/merge" || echo 000)
-            if [ "$mcode" = "401" ] || [ "$mcode" = "403" ] || [ "$mcode" = "000" ]; then
-              echo "WARN: merge with the PAT returned HTTP ${mcode} — $(head -c 200 /tmp/merge-resp.json 2>/dev/null); retrying with the app token" >&2
-              sleep 5
+            # The merge PUT: bounded attempts (ANT-1710). 405 = ruleset
+            # rejection — the force-push→merge race signature (a stale
+            # merge-state read let the job act before GitHub re-evaluated
+            # the new head; v0.13.12, 2026-12-10). On 405, re-run the
+            # settle/confirm read within a bounded budget and retry;
+            # MERGE_MAX_ATTEMPTS caps the loop so a persistently rejected
+            # merge still fails loud. The token fallback (PAT first, app
+            # token on 401/403/000) stays per attempt.
+            local mcode attempt=1
+            while :; do
               mcode=$(curl -sS --max-time 60 -o /tmp/merge-resp.json -w '%{http_code}' \
-                -X PUT "${AUTH[@]}" -H "Content-Type: application/json" \
+                -X PUT "${PR_AUTH[@]}" -H "Content-Type: application/json" \
                 -d '{"merge_method":"merge"}' "${API}/pulls/${PR_NUM}/merge" || echo 000)
-            fi
-            if [ "$mcode" = "200" ] || [ "$mcode" = "202" ]; then
-              echo "Merged PR #${PR_NUM} — the merge push re-runs this job and cuts tag v${new}"
-              return 0
-            fi
+              if [ "$mcode" = "401" ] || [ "$mcode" = "403" ] || [ "$mcode" = "000" ]; then
+                echo "WARN: merge with the PAT returned HTTP ${mcode} — $(head -c 200 /tmp/merge-resp.json 2>/dev/null); retrying with the app token" >&2
+                sleep 5
+                mcode=$(curl -sS --max-time 60 -o /tmp/merge-resp.json -w '%{http_code}' \
+                  -X PUT "${AUTH[@]}" -H "Content-Type: application/json" \
+                  -d '{"merge_method":"merge"}' "${API}/pulls/${PR_NUM}/merge" || echo 000)
+              fi
+              if [ "$mcode" = "200" ] || [ "$mcode" = "202" ]; then
+                echo "Merged PR #${PR_NUM} — the merge push re-runs this job and cuts tag v${new}"
+                return 0
+              fi
+              if [ "$mcode" = "405" ] && [ "$attempt" -lt "$MERGE_MAX_ATTEMPTS" ]; then
+                echo "WARN: merge of PR #${PR_NUM} rejected HTTP 405 (ruleset) on attempt ${attempt}/${MERGE_MAX_ATTEMPTS} — re-confirming within ${CONFIRM_RETRY_BUDGET}s and retrying" >&2
+                attempt=$((attempt+1))
+                sleep "$MERGE_RETRY_BACKOFF"
+                confirm_merge_ready "$PR_NUM" "$BUMP_SHA" "$(( $(date +%s) + CONFIRM_RETRY_BUDGET ))" || return $?
+                continue
+              fi
+              break
+            done
             echo "ERROR: merge of PR #${PR_NUM} returned HTTP ${mcode}: $(cat /tmp/merge-resp.json)" >&2
             return 1
           }
