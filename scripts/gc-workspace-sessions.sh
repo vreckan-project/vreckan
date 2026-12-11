@@ -13,11 +13,18 @@
 #      from under it — the 2026-12-02 run reclaimed bobverley's ANT-1548
 #      worktree out of the base clone that container ant-1548-scan had
 #      mounted at /app (ANT-1553).
-#   3. Orphaned named docker volumes (ANT-1002): volumes whose name matches
-#      --volume-prefix (default ant-) on the docker daemon, with no container
-#      (running or exited) mounting them, whose owning Paperclip issue
-#      (ant-945-sccache -> ANT-945) has been terminal (done/cancelled) for
-#      --volume-terminal-hours (default 24).
+#   3. Orphaned docker volumes (ANT-1002, ANT-1724):
+#        a) named volumes whose name matches --volume-prefix (default ant-),
+#           with no container (running or exited) mounting them, whose owning
+#           Paperclip issue (ant-945-sccache -> ANT-945) has been terminal
+#           (done/cancelled) for --volume-terminal-hours (default 24);
+#        b) anonymous volumes — the com.docker.volume.anonymous label docker
+#           sets on them — with no container (running or exited) referencing
+#           them and older than --anon-volume-age-hours (default 48): the
+#           shape a `docker rm` without -v leaves behind (docker run --rm
+#           self-cleans anonymous volumes since docker 29). Named volumes
+#           (vreckan-sccache et al.) carry no such label and are never
+#           touched by this pass.
 #   4. Regenerable build dirs in terminal worktrees (ANT-1199): `target/` and
 #      `node_modules/` inside worktrees whose owning issue
 #      (worktree name <agent-ws>/<TASK-ID> -> TASK-ID) is terminal
@@ -42,6 +49,11 @@
 #     manifest.
 #   - Volumes keep-and-record on any doubt: referenced by a container, owning
 #     issue not terminal or not queryable, API/docker unreachable.
+#   - Anonymous volumes keep-and-record on any doubt: a container references
+#     them, the creation timestamp is unreadable, or the age gate
+#     (--anon-volume-age-hours) has not been reached. The anonymous label is
+#     the only reclaim signal: a volume whose labels cannot be read is not
+#     treated as anonymous (never reclaimed by doubt).
 #   - Build-dir pruning keep-and-records on any doubt: issue not terminal or
 #     not queryable, API/docker unreachable, tracked entries under the build
 #     dir, a running container with a workspace-scoped bind mount over the
@@ -73,6 +85,9 @@ SCAN_MAXDEPTH=4                          # how deep to scan for .git pointer fil
 DOCKER_BIN="docker"                      # docker CLI used by the volume sweep
 VOLUME_PREFIX="ant-"                     # volume name prefix swept (ANT-1002)
 VOLUME_TERMINAL_HOURS=24                 # owning issue must be terminal this long
+ANON_VOLUME_SWEEP=1                      # 3rd-sweep pass: dangling anonymous volumes (ANT-1724)
+ANON_VOLUME_AGE_HOURS=48                 # min age before reclaiming an anonymous volume
+ANON_VOLUME_LABEL="com.docker.volume.anonymous"  # docker's anonymous-volume label
 BUILD_PRUNE=1                            # 4th sweep: prune build dirs in terminal worktrees (ANT-1199)
 # Host-side root of the data tree the docker daemon bind-mounts: on
 # paperclip01 the daemon sees /srv/paperclip/data where the sandbox sees
@@ -109,6 +124,13 @@ Options:
   --volume-terminal-hours N
                         owning issue must be terminal this long to reclaim
                         (default 24)
+  --anon-volume-age-hours N
+                        reclaim anonymous (com.docker.volume.anonymous
+                        label) dangling volumes at least this old (default
+                        48; ANT-1724)
+  --no-anon-volume-sweep
+                        skip the anonymous-volume pass of the volume sweep
+                        (ANT-1724)
   --no-build-prune      skip the build-dir sweep (ANT-1199): target/ +
                         node_modules/ in done/cancelled-issue worktrees are
                         left alone
@@ -143,6 +165,8 @@ while [[ $# -gt 0 ]]; do
      --docker-bin)     DOCKER_BIN="$2"; shift 2 ;;
      --volume-prefix)  VOLUME_PREFIX="$2"; shift 2 ;;
      --volume-terminal-hours) VOLUME_TERMINAL_HOURS="$2"; shift 2 ;;
+     --anon-volume-age-hours) ANON_VOLUME_AGE_HOURS="$2"; shift 2 ;;
+     --no-anon-volume-sweep)  ANON_VOLUME_SWEEP=0; shift ;;
      --no-build-prune) BUILD_PRUNE=0; shift ;;
      --host-data-root) HOST_DATA_ROOT="$2"; shift 2 ;;
      --host-sudo-ssh-target) HOST_SUDO_SSH_TARGET="$2"; shift 2 ;;
@@ -175,6 +199,7 @@ touch "$SALVAGE_FILE"
 API_OK=0
 API_NOTE="not attempted"
 VOLUME_NOTE="not attempted"
+ANON_VOLUME_NOTE="not attempted"
 BUILD_PRUNE_NOTE="not attempted"
 MOUNTS_OK=0                     # set 1 when docker mount sources were collected
 MOUNTS_NOTE="not attempted"     # manifest line for the worktree in-use check
@@ -916,6 +941,30 @@ volume_age_days() {
   echo $(( (NOW - $(date -d "$created" +%s 2>/dev/null || echo "$NOW")) / 86400 ))
 }
 
+# 0 when volume $1 carries the anonymous label (com.docker.volume.anonymous,
+# the label docker sets on the anonymous volumes `docker run` creates for
+# unnamed mounts — ANT-1724). The label JSON is read with
+# `volume inspect -f '{{json .Labels}}'` and matched as a quoted substring:
+# a named volume's label set is null, and a volume whose labels cannot be
+# read simply does not match — a volume is never anonymous by doubt.
+volume_is_anonymous() {
+  local labels
+  labels="$("$DOCKER_BIN" volume inspect -f '{{json .Labels}}' "$1" 2>/dev/null)" || return 1
+  [[ "$labels" == *"\"${ANON_VOLUME_LABEL}\""* ]]
+}
+
+# Whole hours since the volume was created, from `docker volume inspect`'s
+# CreatedAt; echoes nothing when the timestamp is unreadable or unparseable
+# (the caller then keeps the volume — the age gate cannot be judged).
+volume_age_hours() {
+  local created ts
+  created="$("$DOCKER_BIN" volume inspect -f '{{.CreatedAt}}' "$1" 2>/dev/null)" || created=""
+  [[ -n "$created" ]] || return 0
+  ts="$(date -d "$created" +%s 2>/dev/null)" || ts=""
+  [[ -n "$ts" ]] || return 0
+  echo $(( (NOW - ts) / 3600 ))
+}
+
 # Reclaim a named docker volume that no container (running or exited) mounts
 # and whose owning issue has been terminal for long enough. The volume name
 # carries the owner: ant-945-sccache -> ANT-945. Every doubt path keeps the
@@ -988,25 +1037,98 @@ consider_volume() {
   return 0
 }
 
+# Reclaim an ANONYMOUS docker volume (the com.docker.volume.anonymous label,
+# ANT-1724) that no container (running or exited) references and that is at
+# least --anon-volume-age-hours old. The orphan shape: a container
+# `docker rm`'d without -v — `docker run --rm` self-cleans anonymous volumes
+# since docker 29, but a plain rm leaves the volume dangling on the daemon.
+# The caller (sweep_volumes) pre-filters on the anonymous label, so every
+# volume reaching here is anonymous, unreferenced-or-not and judged on the
+# remaining criteria; every doubt path keeps the volume and records why.
+# $1 = volume name/id.
+consider_anonymous_volume() {
+  local name="$1" refs size_h size_b age_h
+  refs="$("$DOCKER_BIN" ps -aq --filter "volume=$name" 2>/dev/null || true)"
+  size_h="$(volume_size_str "$name")"
+  size_b="$(size_to_bytes "$size_h")"
+  age_h="$(volume_age_hours "$name")"
+
+  if [[ -n "$refs" ]]; then
+    add_kept "volume:$name" "${size_b:-${size_h:-?}}" "${age_h:-?}h" \
+      "referenced by container(s): $(echo "$refs" | tr '\n' ' ')"
+    return 0
+  fi
+  if [[ -z "$age_h" ]]; then
+    add_kept "volume:$name" "${size_b:-${size_h:-?}}" "?" \
+      "creation timestamp unreadable; kept when in doubt"
+    return 0
+  fi
+  if (( age_h < ANON_VOLUME_AGE_HOURS )); then
+    add_kept "volume:$name" "${size_b:-${size_h:-?}}" "${age_h}h" \
+      "young (age ${age_h}h < ${ANON_VOLUME_AGE_HOURS}h gate)"
+    return 0
+  fi
+
+  if (( DRY_RUN == 0 )); then
+    if "$DOCKER_BIN" volume rm "$name" 2>/dev/null; then
+      add_reclaimed "volume:$name" "${size_b:-${size_h:-?}}" "${age_h}h" \
+        "dangling anonymous volume (no container references it, age ${age_h}h >= ${ANON_VOLUME_AGE_HOURS}h gate)" ""
+      if [[ -n "$size_b" ]]; then
+        BYTES_FREED=$((BYTES_FREED + size_b))
+      fi
+      log "reclaimed anonymous volume ${name} (${size_h:-?} bytes, age ${age_h}h)"
+    else
+      add_kept "volume:$name" "${size_b:-${size_h:-?}}" "${age_h}h" "volume rm failed; kept"
+    fi
+  else
+    add_reclaimed "volume:$name" "${size_b:-${size_h:-?}}" "${age_h}h" \
+      "DRY-RUN: dangling anonymous volume (no container references it, age ${age_h}h >= ${ANON_VOLUME_AGE_HOURS}h gate)" ""
+  fi
+  return 0
+}
+
 sweep_volumes() {
   local name
   if ! command -v "$DOCKER_BIN" >/dev/null 2>&1; then
     VOLUME_NOTE="skipped (${DOCKER_BIN} not found)"
+    ANON_VOLUME_NOTE="$VOLUME_NOTE"
     return 0
   fi
   if ! "$DOCKER_BIN" volume ls -q > "$TMP/vols" 2>"$TMP/vol-ls.err"; then
     VOLUME_NOTE="skipped (volume ls failed: $(head -c 120 "$TMP/vol-ls.err" 2>/dev/null))"
+    ANON_VOLUME_NOTE="$VOLUME_NOTE"
     return 0
   fi
   "$DOCKER_BIN" system df -v > "$TMP/vol-df" 2>/dev/null || true
-  local scanned=0
+  local scanned=0 anon_checked=0 anon_found=0
   while IFS= read -r name; do
     [[ -n "$name" ]] || continue
     case "$name" in
-      "$VOLUME_PREFIX"*) scanned=$((scanned + 1)); consider_volume "$name" ;;
+      "$VOLUME_PREFIX"*)
+        scanned=$((scanned + 1))
+        consider_volume "$name"
+        ;;
+      *)
+        # Anonymous-volume pass (ANT-1724): every non-prefix volume is a
+        # candidate; the anonymous label is the reclaim signal, so anything
+        # else (named caches, unrelated volumes) is skipped silently.
+        if (( ANON_VOLUME_SWEEP == 0 )); then
+          continue
+        fi
+        anon_checked=$((anon_checked + 1))
+        if volume_is_anonymous "$name"; then
+          anon_found=$((anon_found + 1))
+          consider_anonymous_volume "$name"
+        fi
+        ;;
     esac
   done < "$TMP/vols"
   VOLUME_NOTE="ok (${scanned} ${VOLUME_PREFIX}* volumes scanned)"
+  if (( ANON_VOLUME_SWEEP == 0 )); then
+    ANON_VOLUME_NOTE="skipped (--no-anon-volume-sweep)"
+  else
+    ANON_VOLUME_NOTE="ok (${anon_found} anonymous of ${anon_checked} non-${VOLUME_PREFIX}* volumes checked)"
+  fi
   return 0
 }
 
@@ -1262,6 +1384,7 @@ write_manifest() {
     echo "- API signals: ${API_NOTE}"
     echo "- Worktree mount check (running containers): ${MOUNTS_NOTE}"
     echo "- Volumes (${DOCKER_BIN}, prefix ${VOLUME_PREFIX}, terminal ${VOLUME_TERMINAL_HOURS}h): ${VOLUME_NOTE}"
+    echo "- Anonymous volumes (${DOCKER_BIN}, label ${ANON_VOLUME_LABEL}, age >= ${ANON_VOLUME_AGE_HOURS}h): ${ANON_VOLUME_NOTE}"
     echo "- Build-dir prune (target/, node_modules/ in terminal-issue worktrees): ${BUILD_PRUNE_NOTE}"
     echo
     echo "## Reclaimed (${RECLAIM_COUNT})"
