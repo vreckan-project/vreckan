@@ -46,6 +46,24 @@
 #   other-vol   : does not match the ant- prefix
 #               -> absent from the manifest entirely
 #
+# Anonymous-volume scenarios (ANT-1724; the fake docker's `volume inspect`
+# answers {{json .Labels}} from `fake-vol-labels/<name>`, absent -> null —
+# what the real daemon prints for a volume without labels):
+#   anon-old    : 64-hex name, anonymous label, 3 days old, no container
+#                 -> RECLAIMED, "dangling anonymous volume" (>= 48h gate)
+#   anon-young  : anonymous label, 2 hours old, no container
+#                 -> KEPT, "young" (< 48h gate)
+#   anon-ref    : anonymous label, 3 days old, mounted by a container
+#                 -> KEPT, "referenced by container"
+#   anon-nolabel: 64-hex name, NO label, 3 days old, no container
+#                 -> absent from the manifest (the label is the only signal)
+#   vreckan-sccache: named cache volume, no label
+#                 -> absent from the manifest (named volumes are never
+#                    anonymous; the intentional cache survives every sweep)
+# The second run passes --no-anon-volume-sweep (the pass skips); the third
+# run re-runs with --anon-volume-age-hours 999999 against a re-created old
+# anonymous volume: the gate then KEEPS it "young" (the gate is respected).
+#
 # Build-dir prune scenarios (ANT-1199; the worktree is KEPT by the
 # worktree sweep — branch still on origin — while its target/ and
 # node_modules/ are judged against the owning issue's terminal state):
@@ -196,7 +214,8 @@ PY
 # $FAKE_DOCKER_FIXTURE: `fake-volumes` (one name per line, the `volume ls -q`
 # output), `fake-vol-refs/<name>` (non-empty => a container mounts it),
 # `fake-vol-created/<name>` (the CreatedAt; also the existence marker that
-# the volume still exists after `volume rm`).
+# the volume still exists after `volume rm`), `fake-vol-labels/<name>` (the
+# `{{json .Labels}}` answer; absent => null, ANT-1724).
 FAKE_BIN="$FIXTURE/bin"
 mkdir -p "$FAKE_BIN"
 cat > "$FAKE_BIN/docker" <<'SH'
@@ -207,14 +226,20 @@ case "${1:-}" in
     case "${2:-}" in
       ls) sed -n 's/^vol://p' "$fix/fake-volumes" ;;
       inspect)
-        # ... -f {{.CreatedAt}} <name>
+        # ... -f {{.CreatedAt}} <name>  or  -f '{{json .Labels}}' <name>
+        # (ANT-1724): the label format answers from fake-vol-labels/<name>;
+        # a missing file prints null, what the real daemon prints for a
+        # volume without labels.
         name="${@: -1}"
-        cat "$fix/fake-vol-created/$name" 2>/dev/null || true
+        case "${4:-}" in
+          *Labels*) cat "$fix/fake-vol-labels/$name" 2>/dev/null || echo null ;;
+          *)        cat "$fix/fake-vol-created/$name" 2>/dev/null || true ;;
+        esac
         ;;
       rm)
         name="$3"
         if [[ -e "$fix/fake-vol-created/$name" ]]; then
-          rm -f "$fix/fake-vol-created/$name"
+          rm -f "$fix/fake-vol-created/$name" "$fix/fake-vol-labels/$name"
           echo "$name" >> "$fix/reclaimed-volumes"
         else
           echo "Error: no such volume: $name" >&2
@@ -376,10 +401,11 @@ exec "$real" "$@"
 SH
 chmod +x "$FAKE_BIN/git"
 
-# --- volume fixtures (ANT-1002) ---
+# --- volume fixtures (ANT-1002, ANT-1724) ---
 VOLREFS="$FIXTURE/fake-vol-refs"
 VOLCREATED="$FIXTURE/fake-vol-created"
-mkdir -p "$VOLREFS" "$VOLCREATED"
+VOLLABELS="$FIXTURE/fake-vol-labels"
+mkdir -p "$VOLREFS" "$VOLCREATED" "$VOLLABELS"
 : > "$FIXTURE/fake-volumes"
 : > "$FIXTURE/fake-vol-sizes"
 : > "$FIXTURE/reclaimed-volumes"
@@ -398,6 +424,28 @@ add_fake_volume ant-903-sccache 1.1MB   "$(date -u -d '3 days ago' +%Y-%m-%dT%H:
 add_fake_volume ant-904-sccache 3.3MB   "$(date -u -d '3 days ago' +%Y-%m-%dT%H:%M:%S.000Z)"
 add_fake_volume ant-noid-cache  0.5MB   "$(date -u -d '3 days ago' +%Y-%m-%dT%H:%M:%S.000Z)"
 add_fake_volume other-vol       9.9MB   "$(date -u -d '3 days ago' +%Y-%m-%dT%H:%M:%S.000Z)"
+
+# --- anonymous-volume fixtures (ANT-1724) ---
+# Anonymous volumes carry docker's com.docker.volume.anonymous label and a
+# 64-char hex name; the dangling shape a `docker rm` without -v leaves behind.
+# vreckan-sccache is the intentional persistent named cache: old and
+# unreferenced, but unlabeled — the label is the only reclaim signal.
+set_fake_vol_labels() { # name labels-json
+  printf '%s' "$2" > "$VOLLABELS/$1"
+}
+ANON_LABELED='{"com.docker.volume.anonymous":""}'
+ANON_OLD_ID="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+ANON_YOUNG_ID="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+ANON_REF_ID="cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+ANON_NOLABEL_ID="dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+add_fake_volume "$ANON_OLD_ID"    2.2MB "$(date -u -d '3 days ago' +%Y-%m-%dT%H:%M:%S.000Z)"
+set_fake_vol_labels "$ANON_OLD_ID" "$ANON_LABELED"
+add_fake_volume "$ANON_YOUNG_ID"  0.1MB "$(date -u -d '2 hours ago' +%Y-%m-%dT%H:%M:%S.000Z)"
+set_fake_vol_labels "$ANON_YOUNG_ID" "$ANON_LABELED"
+add_fake_volume "$ANON_REF_ID"    1.5MB "$(date -u -d '3 days ago' +%Y-%m-%dT%H:%M:%S.000Z)" c0ffeeaa
+set_fake_vol_labels "$ANON_REF_ID" "$ANON_LABELED"
+add_fake_volume "$ANON_NOLABEL_ID" 0.9MB "$(date -u -d '3 days ago' +%Y-%m-%dT%H:%M:%S.000Z)"
+add_fake_volume vreckan-sccache   4.7GB "$(date -u -d '30 days ago' +%Y-%m-%dT%H:%M:%S.000Z)"
 
 # Each scenario gets its own base repo + bare origin so remote-config
 # mutations (set-url / remote remove) cannot leak between scenarios.
@@ -901,6 +949,26 @@ else
   pass "vol other-vol: absent from the manifest (prefix not matched)"
 fi
 
+# --- anonymous-volume assertions (ANT-1724) ---
+# The labeled old+unreferenced anonymous volume reclaims; the young and the
+# referenced ones keep; the unlabeled 64-hex volume and the named
+# vreckan-sccache cache carry no anonymous label -> never judged, absent.
+expect_volume_reclaimed "$ANON_OLD_ID" "dangling anonymous volume"
+expect_volume_kept      "$ANON_YOUNG_ID" "young"
+expect_volume_kept      "$ANON_REF_ID" "referenced by container"
+for absent_vol in "$ANON_NOLABEL_ID" vreckan-sccache; do
+  if grep -q "volume:${absent_vol}" "$MANIFEST"; then
+    fail "vol ${absent_vol}: non-anonymous volume appears in the manifest"
+  else
+    pass "vol ${absent_vol}: absent from the manifest (no anonymous label)"
+  fi
+done
+if grep -qF 'ok (3 anonymous of 6 non-ant-* volumes checked)' "$MANIFEST"; then
+  pass "anon pass note: 3 anonymous of 6 non-prefix volumes checked"
+else
+  fail "anon pass note missing/wrong: $(grep -i 'anonymous' "$MANIFEST" || echo 'no Anonymous volumes line')"
+fi
+
 # The reclaimed volume's bytes must be counted in the totals line (the
 # reclaimed ant-900-sccache is 10.5MB = 10,500,000 bytes; worktree reclaims
 # only add to it).
@@ -935,6 +1003,7 @@ SUMMARY2="$(
     --manifest-dir "$MANIFESTS" \
     --cwd "$WT_ACTIVE" \
     --docker-bin "$FAKE_BIN/docker" \
+    --no-anon-volume-sweep \
     2>"$FIXTURE/gc-stderr-2"
 )" || {
   echo "FAIL: second gc run exited non-zero:" >&2
@@ -970,6 +1039,78 @@ if grep -q 'unavailable' "$MANIFEST2"; then
   pass "2nd run manifest: mount check marked unavailable"
 else
   fail "2nd run manifest: mount check note not marked unavailable: $(grep -i 'mount' "$MANIFEST2" || echo 'missing')"
+fi
+# --no-anon-volume-sweep: the anonymous pass must record its skip.
+if grep -qF 'Anonymous volumes' "$MANIFEST2" && grep -qF 'skipped (--no-anon-volume-sweep)' "$MANIFEST2"; then
+  pass "2nd run manifest: anonymous pass skipped (--no-anon-volume-sweep)"
+else
+  fail "2nd run manifest: anonymous skip note missing: $(grep -i 'anonymous' "$MANIFEST2" || echo 'no Anonymous volumes line')"
+fi
+
+# ------------------------------------------- third run: anonymous age gate --
+# --anon-volume-age-hours 999999 puts the gate out of reach. The run-1
+# victim (ANON_OLD_ID) is restored on the fake daemon (its created/label
+# files were deleted by the reclaim) and must now be KEPT "young" instead
+# of reclaimed — the age gate is respected, not just the label and the
+# dangling check. The daemon is back up (ps-down removed).
+rm -f "$FIXTURE/ps-down"
+printf '%s' "$(date -u -d '3 days ago' +%Y-%m-%dT%H:%M:%S.000Z)" > "$VOLCREATED/$ANON_OLD_ID"
+set_fake_vol_labels "$ANON_OLD_ID" "$ANON_LABELED"
+SUMMARY3="$(
+  PATH="$FAKE_BIN:$PATH" \
+  BASH_ENV="$NOOP_BASHRC" \
+  PAPERCLIP_API_URL="http://127.0.0.1:${API_PORT}/api" \
+  PAPERCLIP_API_KEY=test \
+  PAPERCLIP_COMPANY_ID=test \
+  PAPERCLIP_RUN_ID=gc-test-run-3 \
+  FAKE_DOCKER_FIXTURE="$FIXTURE" \
+  FAKE_HOST_SUDO_FIXTURE="$HOSTFIX" \
+    bash "$GC" \
+    --workspace-root "$FIXTURE/workspaces" \
+    --scratch-root "$SCRATCH" \
+    --salvage-dir "$SCRATCH/salvage" \
+    --manifest-dir "$MANIFESTS" \
+    --cwd "$WT_ACTIVE" \
+    --docker-bin "$FAKE_BIN/docker" \
+    --anon-volume-age-hours 999999 \
+    2>"$FIXTURE/gc-stderr-3"
+)" || {
+  echo "FAIL: third gc run exited non-zero:" >&2
+  cat "$FIXTURE/gc-stderr-3" >&2
+  exit 1
+}
+MANIFEST3="$(grep '^manifest: ' <<<"$SUMMARY3" | sed 's/^manifest: //')"
+if [[ ! -f "$MANIFEST3" ]]; then
+  echo "FAIL: third manifest not found at $MANIFEST3" >&2
+  echo "$SUMMARY3" >&2
+  exit 1
+fi
+kept_rows3() { awk '/^## Kept/,/^## Salvage/' "$MANIFEST3"; }
+expect_kept3() { # name reason-substring
+  local name="$1" why="$2" row
+  row="$(kept_rows3 | grep -F "volume:${name}\`" || true)"
+  if [[ -n "$row" && "$row" == *"$why"* && -e "$VOLCREATED/$name" ]]; then
+    pass "vol ${name}: 3rd run kept (${why}), fake volume intact"
+  else
+    [[ -n "$row" ]] || row="<absent from Kept section>"
+    fail "vol ${name}: 3rd run expected KEPT (${why}); manifest row: ${row}"
+  fi
+}
+expect_kept3 "$ANON_OLD_ID" "young"
+expect_kept3 "$ANON_YOUNG_ID" "young"
+expect_kept3 "$ANON_REF_ID" "referenced by container"
+if grep -qF 'age >= 999999h' "$MANIFEST3"; then
+  pass "3rd run manifest: anonymous age gate flag plumbed through (--anon-volume-age-hours 999999)"
+else
+  fail "3rd run manifest: age gate not visible: $(grep -i 'anonymous' "$MANIFEST3" || echo 'no Anonymous volumes line')"
+fi
+# ANON_OLD_ID was reclaimed in run 1 (its name is in reclaimed-volumes);
+# the 3rd-run keep must NOT have re-reclaimed it: the created file survived
+# (checked above) and no second reclaim entry appeared for it.
+if [[ "$(grep -xc "$ANON_OLD_ID" "$FIXTURE/reclaimed-volumes")" == 1 ]]; then
+  pass "3rd run: the gated anonymous volume was not reclaimed a second time"
+else
+  fail "3rd run: reclaimed-volumes log shows $(grep -xc "$ANON_OLD_ID" "$FIXTURE/reclaimed-volumes") entries for $ANON_OLD_ID"
 fi
 
 echo
