@@ -424,3 +424,92 @@ async fn test_reap_ephemeral_sessions_stops_containers_and_keeps_rows() {
     }
     force_cleanup(&client, &ids).await;
 }
+
+/// ANT-1728: an ephemeral (cleanroom) session must leave no host-data-root
+/// residue after stop. The nested shared-files bind destination
+/// (`{container_config}/Desktop/files`) used to be auto-created root:root by
+/// the container runtime *inside* the ephemeral home bind, so the
+/// unprivileged server could not remove it on stop and
+/// `vreckan_ephemeral/<uuid>/Desktop/files` survived every session. The fix
+/// pre-creates the skeleton server-side before launch; this test verifies
+/// both halves: the skeleton exists while the session runs, and the whole
+/// staging tree (home + shared) is reclaimed after stop.
+#[tokio::test]
+async fn test_ephemeral_stop_leaves_no_host_residue() {
+    if !docker_available().await {
+        eprintln!("skipping: Docker daemon not reachable");
+        return;
+    }
+    let _root = TempDir::new();
+    let mut sc = SecureClient::new(build_state(_root.path()).await);
+    let resp = sc.login("admin", "admin1234").await;
+    assert_eq!(resp.status, StatusCode::OK, "login failed: {:?}", resp.body);
+    sc.handshake().await;
+    let app_id = seed_probe_app(&sc).await;
+    real_docker(&sc).await;
+
+    let client = bollard::Docker::connect_with_local_defaults().unwrap();
+    let launched: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let launched2 = launched.clone();
+    let result: Result<(), String> = async {
+        let (status, body) = sc
+            .call("POST", "/api/launch/simple", Some(&json!({ "application_id": app_id })))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{:?}", body);
+        let session_id = body.unwrap()["session_id"].as_str().unwrap().to_string();
+        let session = sc.state.sessions.read().await.get(&session_id).cloned().unwrap();
+        // The probe app is cleanroom (home_directories=false) -> ephemeral.
+        assert_eq!(session["ephemeral"], true, "cleanroom launch must be marked ephemeral");
+        let instance_id = session["instance_id"].as_str().unwrap().to_string();
+        launched2.lock().unwrap().push(instance_id.clone());
+        let hmp = session["host_mount_path"].as_str().unwrap().to_string();
+        let sfp = session["shared_files_path"].as_str().unwrap().to_string();
+
+        // The nested bind destination must be pre-created server-side
+        // (server-owned) before the container starts — that is what keeps
+        // the runtime from auto-creating it root:root inside the home bind.
+        let skeleton = std::path::Path::new(&hmp).join("Desktop").join("files");
+        assert!(
+            skeleton.is_dir(),
+            "ephemeral home must carry a pre-created Desktop/files skeleton: {}",
+            skeleton.display()
+        );
+
+        let (status2, _) = sc
+            .call("DELETE", &format!("/api/sessions/{session_id}"), Some(&json!({})))
+            .await;
+        assert_eq!(status2, StatusCode::NO_CONTENT);
+        // ANT-654: container teardown + ephemeral directory cleanup run in
+        // the background, so poll until both are done.
+        for _ in 0..60 {
+            let container_gone = client.inspect_container(&instance_id, None).await.is_err();
+            let storage_gone =
+                !std::path::Path::new(&hmp).exists() && !std::path::Path::new(&sfp).exists();
+            if container_gone && storage_gone {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        assert!(
+            client.inspect_container(&instance_id, None).await.is_err(),
+            "ephemeral container must be removed on session stop"
+        );
+        assert!(
+            !std::path::Path::new(&hmp).exists(),
+            "session stop must reclaim the whole ephemeral home tree, but {} still exists (ANT-1728 residue)",
+            hmp
+        );
+        assert!(
+            !std::path::Path::new(&sfp).exists(),
+            "session stop must reclaim the ephemeral shared-files directory, but {} still exists",
+            sfp
+        );
+        Ok(())
+    }.await;
+    let ids = launched.lock().unwrap().clone();
+    if let Err(e) = result {
+        force_cleanup(&client, &ids).await;
+        panic!("{e}");
+    }
+    force_cleanup(&client, &ids).await;
+}

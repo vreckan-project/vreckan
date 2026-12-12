@@ -2965,6 +2965,30 @@ pub async fn launch_common(
                 mode: "rw".into(),
             },
         );
+        // ANT-1728: pre-create the nested bind destination inside the home
+        // staging dir. When the shared-files target (`{container_config}/
+        // Desktop/files`) is nested inside the home mount, the container
+        // runtime auto-creates the missing destination *inside* the home bind
+        // as root:root; the unprivileged server then cannot remove it on
+        // stop and `vreckan_ephemeral/<uuid>/Desktop/files` survives as
+        // residue. Creating it here (server-owned) leaves the runtime nothing
+        // to auto-create, so the whole staging tree reclaims cleanly.
+        //
+        // Stage it at the SERVER-side path, not the translated (daemon-side)
+        // bind source. `create_dir_all` runs in the server's namespace, and
+        // the prefix map is derived from the self-container's own mounts, so
+        // the server-side path is exactly what maps through the server bind
+        // onto the host directory the daemon mounts. The translated host path
+        // is unreachable from inside the server container, so staging there
+        // drops the skeleton in the container's own filesystem and leaves the
+        // daemon to auto-create the real destination root:root — the residue
+        // this fix exists to prevent. This also keeps the skeleton on the same
+        // path `cleanup_ephemeral` later removes.
+        if is_ephemeral_launch {
+            if let Some(hmp) = host_mount_path.as_deref() {
+                std::fs::create_dir_all(format!("{hmp}/Desktop/files")).ok();
+            }
+        }
         // Write the uploaded file into the shared-files area, optionally open it.
         if let (Some(src), Some(fname)) = (&file_source, filename) {
             let file_dest_dir = sfp.clone();
@@ -3891,7 +3915,11 @@ fn copy_dir_recursive(src: &str, dst: &str) -> std::io::Result<()> {
 fn cleanup_ephemeral(host_mount_path: &Option<String>, ephemeral_base: &str) {
     if let Some(p) = host_mount_path {
         if p.starts_with(ephemeral_base) {
-            let _ = std::fs::remove_dir_all(p);
+            // ANT-1728: removal failures used to be swallowed silently,
+            // leaving residue under the ephemeral base with no log trail.
+            if let Err(e) = std::fs::remove_dir_all(p) {
+                warn!("Failed to remove ephemeral home directory {p}: {e}");
+            }
         }
     }
 }
@@ -4668,13 +4696,24 @@ pub async fn stop_session(state: &AppState, session_id: &str) -> Result<(), sea_
         let ephemeral_base = format!("{}/vreckan_ephemeral", storage_path);
         if let Some(hmp) = &host_mount_path {
             if hmp.starts_with(&ephemeral_base) && std::path::Path::new(hmp).exists() {
-                let _ = std::fs::remove_dir_all(hmp);
+                // ANT-1728: log removal failures instead of swallowing them —
+                // a silent failure here is what let root-owned residue
+                // accumulate under the ephemeral base unnoticed.
+                if let Err(e) = std::fs::remove_dir_all(hmp) {
+                    warn!(
+                        "[{session_id_bg}] Failed to remove ephemeral home directory {hmp}: {e}"
+                    );
+                }
             }
         }
         if let Some(sfp) = &shared_files_path {
             if sfp.starts_with(&ephemeral_base) && std::path::Path::new(sfp).exists() {
-                let _ = std::fs::remove_dir_all(sfp);
-                info!("[{session_id_bg}] Removed ephemeral shared files directory.");
+                match std::fs::remove_dir_all(sfp) {
+                    Ok(()) => info!("[{session_id_bg}] Removed ephemeral shared files directory."),
+                    Err(e) => warn!(
+                        "[{session_id_bg}] Failed to remove ephemeral shared files directory {sfp}: {e}"
+                    ),
+                }
             }
         }
         info!("[{session_id_bg}] Containers stopped and cleaned up.");
@@ -4747,7 +4786,10 @@ pub async fn reap_ephemeral_sessions(state: &AppState) {
                 continue;
             };
             if p.starts_with(&ephemeral_base) && std::path::Path::new(p).exists() {
-                let _ = std::fs::remove_dir_all(p);
+                // ANT-1728: log removal failures instead of swallowing them.
+                if let Err(e) = std::fs::remove_dir_all(p) {
+                    warn!("[{session_id}] Failed to remove ephemeral {key} directory {p}: {e}");
+                }
             }
         }
         info!("[{session_id}] Reaped ephemeral session storage.");
@@ -4880,9 +4922,15 @@ pub async fn recreate_session(
             // container was gone (stop/recreate gap); Docker rejects a bind
             // whose source path is missing, so recreate it first (ANT-378).
             let ephemeral_base = format!("{}/vreckan_ephemeral", state.settings.storage_path);
-            for host in volumes.keys() {
+            for (host, spec) in volumes.iter() {
                 if host.starts_with(&ephemeral_base) {
                     std::fs::create_dir_all(host).ok();
+                    // ANT-1728: also re-stage the nested shared-files
+                    // destination inside an ephemeral home so the runtime
+                    // does not auto-create it root-owned at relaunch.
+                    if spec.bind == state.settings.container_config_path {
+                        std::fs::create_dir_all(format!("{host}/Desktop/files")).ok();
+                    }
                 }
             }
         }

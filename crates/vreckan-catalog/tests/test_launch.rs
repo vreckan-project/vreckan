@@ -245,6 +245,16 @@ async fn test_launch_cleanroom_uses_ephemeral_storage() {
     let shared = keys.iter().find(|p| **p != host_mount).cloned().unwrap();
     assert!(shared.starts_with(&ephemeral_base));
     assert!(shared.contains(&result.session_id));
+    // ANT-1728: the nested shared-files destination must be pre-created
+    // server-side inside the ephemeral home, so the container runtime does
+    // not auto-create it root:root (which the unprivileged stop path then
+    // cannot remove, leaving residue on the data root).
+    let skeleton = std::path::Path::new(host_mount).join("Desktop").join("files");
+    assert!(
+        skeleton.is_dir(),
+        "ephemeral home must carry a pre-created Desktop/files skeleton: {}",
+        skeleton.display()
+    );
 }
 
 #[tokio::test]
