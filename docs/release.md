@@ -67,7 +67,16 @@ by a concurrency group) decides which path this push takes from the current
   exist. If `main` moves under the run (back-to-back merges), the bump
   re-derives from the new tip and retries once (re-staging the fresh
   commit), so each merge gets its own sequential number (0.11.10, 0.11.11,
-  …) instead of racing for the same tag.
+  …) instead of racing for the same tag. The staging branch is dropped
+  from GitHub and the Gitea mirror when the bump job merges the PR itself
+  (ANT-1597). When the automated bump fails and a human merges the staging
+  PR by hand, the cleanup still happens: a sweep at the end of every
+  `bump-and-tag` run (any path) deletes `release/bump-*` branches whose
+  commits are fully landed in `main` (`git cherry` — no un-landed commit:
+  merge-landed ancestors and squash-landed patch equivalents alike; an
+  in-flight branch reads as un-landed and is kept). Before it, a
+  hand-merged bump leaked its staging branch on both remotes until the
+  daily 14-day stale-branch sweep (v0.13.9–v0.13.13, ANT-1776).
 
 ### Explicit releases (minor / major)
 
