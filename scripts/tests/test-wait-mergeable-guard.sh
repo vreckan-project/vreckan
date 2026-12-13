@@ -149,6 +149,13 @@ for v in SETTLE_SECONDS UNSTABLE_STREAK_LIMIT MERGE_MAX_ATTEMPTS MERGE_RETRY_BAC
   grep -q "^${v}=" "$GUARD" || die "guard regression: $v missing from scripts/wait-mergeable-guard.sh"
 done
 grep -q '^REQUIRED_CHECKS=(' "$GUARD" || die "guard regression: REQUIRED_CHECKS missing from scripts/wait-mergeable-guard.sh"
+# The confirm query's head-SHA selector must be headRef.target…Commit.oid:
+# the GraphQL Ref type has no oid field of its own (ANT-1776 — the v0.13.13
+# run died on "Field 'oid' doesn't exist on type 'Ref'", 10 bad confirm
+# reads, then a manual merge). The mock below mirrors the payload shape;
+# these pins catch a query-side revert the mock cannot see.
+grep -q 'headRef{target{\.\.\. on Commit{oid}}}' "$GUARD" || die "guard regression: the confirm query must read the head SHA via headRef{target{... on Commit{oid}}} (ANT-1776)"
+! grep -q 'headRef{oid}' "$GUARD" || die "guard regression: headRef{oid} is not a valid GraphQL selector — Ref has no oid field (ANT-1776)"
 
 # Build a statuses fixture from the workflow's own REQUIRED_CHECKS so the
 # fixture tracks the ruleset list. $1 = output file, $2 = success|failure|missing.
@@ -222,9 +229,9 @@ curl() {
       http=$(printf '%s' "$line" | jq -r '.http // 200')
       if [ -n "$head" ] && [ -n "$state" ]; then
         jq -n --arg h "$head" --arg s "$state" \
-          '{data:{repository:{pullRequest:{headRef:{oid:$h},mergeStateStatus:$s}}}}' > "$out"
+          '{data:{repository:{pullRequest:{headRef:{target:{oid:$h}},mergeStateStatus:$s}}}}' > "$out"
       else
-        printf '{"data":{"repository":{"pullRequest":{"headRef":{},"mergeStateStatus":null}}}}\n' > "$out"
+        printf '{"data":{"repository":{"pullRequest":{"headRef":{"target":{}},"mergeStateStatus":null}}}}\n' > "$out"
       fi
       if [ -n "$wf" ]; then echo "$http"; fi
       return 0 ;;

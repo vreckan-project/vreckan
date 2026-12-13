@@ -16,8 +16,8 @@
 # re-run read GitHub's mergeStateStatus ~1 s after the force-push and
 # got a STALE CLEAN — the pre-force-push state, computed before the new
 # head's required checks re-posted — and the merge was rejected 405
-# "rule violations", needing a manual merge. headRef.oid (the git ref)
-# updates promptly; the COMPUTED merge state is what lags. The rule this
+# "rule violations", needing a manual merge. The head ref's OID (the git
+# ref) updates promptly; the COMPUTED merge state is what lags. The rule this
 # guard encodes: a single merge-state read is never the merge decision.
 #
 # The pieces (each keeps its full documentation inline):
@@ -107,7 +107,7 @@ wait_for_checks() {
 # rejected 405 "rule violations", needing a manual merge. This
 # confirm re-verifies immediately before the merge:
 #   1. the PR head must equal the SHA this run staged
-#      (headRef.oid — the git ref; the computed merge state is
+#      (the head ref's OID — the git ref; the computed merge state is
 #      what lags, the head ref is what the merge acts on),
 #   2. the required commit statuses must be green on that exact
 #      SHA (wait_for_checks — a direct per-SHA read that cannot
@@ -132,11 +132,15 @@ confirm_merge_ready() {
   name="${GITHUB_REPOSITORY##*/}"
   echo "Confirming PR #${pr} merge-ready on ${expected:0:8}: head check + per-SHA checks + ${SETTLE_SECONDS}s settle window"
   while :; do
-    body=$(jq -n --arg q "query{repository(owner:\"${owner}\",name:\"${name}\"){pullRequest(number:${pr}){headRef{oid} mergeStateStatus}}}" '{query: $q}')
+    # The head SHA rides headRef.target…Commit.oid: the GraphQL Ref type
+    # has NO oid field of its own (verified against the live schema
+    # 2026-12-13, ANT-1776 — the v0.13.13 run died here: every confirm
+    # read answered "Field 'oid' doesn't exist on type 'Ref'").
+    body=$(jq -n --arg q "query{repository(owner:\"${owner}\",name:\"${name}\"){pullRequest(number:${pr}){headRef{target{... on Commit{oid}}} mergeStateStatus}}}" '{query: $q}')
     code=$(curl -sS --max-time 30 -o /tmp/pr-confirm.json -w '%{http_code}' \
       "${PR_AUTH[@]}" -X POST -H "Content-Type: application/json" \
       -d "$body" "https://api.github.com/graphql" || echo 000)
-    head=$(jq -r '.data.repository.pullRequest.headRef.oid // empty' /tmp/pr-confirm.json 2>/dev/null)
+    head=$(jq -r '.data.repository.pullRequest.headRef.target.oid // empty' /tmp/pr-confirm.json 2>/dev/null)
     mstate=$(jq -r '.data.repository.pullRequest.mergeStateStatus // empty' /tmp/pr-confirm.json 2>/dev/null)
     gerr=$(jq -r '.errors[0].message // empty' /tmp/pr-confirm.json 2>/dev/null)
     if [ -z "$head" ] || [ -z "$mstate" ] || [ "$mstate" = "null" ] || [ -n "$gerr" ]; then

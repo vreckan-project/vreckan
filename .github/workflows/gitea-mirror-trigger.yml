@@ -133,6 +133,20 @@
 #        bump re-derives from the new main tip and retries once (re-staging
 #        the fresh commit), so back-to-back merges get distinct sequential
 #        numbers instead of racing for the same tag.
+#     7. After EVERY run (any path, `if: always()`), sweeps the
+#        release/bump-* staging branches on BOTH remotes and deletes the
+#        ones whose head is fully landed in main — `git cherry` against
+#        this run's main tip reports no '+' commit (merge-landed: the
+#        head is an ancestor; squash-landed: its patch is patch-id-
+#        equivalent to the squashed commit). The bump step's own delete
+#        (ANT-1597) only runs on the success path; a failed automated
+#        bump whose PR a human merges by hand leaked the staging branch
+#        on both remotes (v0.13.9/v0.13.12/v0.13.13 — ANT-1776, cleaned
+#        2026-12-13) until the daily 14-day stale-branch sweep. In-flight
+#        branches (their bump commit post-dates this run's pre-merge main
+#        tip) read '+' and are kept — the next run's sweep reclaims them.
+#        Best-effort (continue-on-error + per-side warns): cleanup must
+#        not redden a green release run; the daily sweep is the backstop.
 #     The job is serialized by a concurrency group (cancel-in-progress:
 #     false), so queued pushes each run in order. Consequence: every merge
 #     to main that touches source is a patch release and, via the
@@ -1453,3 +1467,108 @@ jobs:
           gh release create "$TAG" --target "${GITHUB_SHA}" \
             --title "Release ${TAG}" --notes-file /tmp/release-notes.md
           echo "Created GitHub Release ${TAG}"
+
+      - name: Sweep landed release/bump-* staging branches
+        # Decouples staging-branch cleanup from the bump step's success-path
+        # delete (ANT-1597): a failed automated bump whose PR a human merges
+        # by hand used to leak release/bump-* on BOTH remotes — GitHub only
+        # if the human deleted the head at merge time (deleteBranchOnMerge
+        # is false) and the Gitea mirror NEVER (v0.13.9/v0.13.12/v0.13.13,
+        # ANT-1776). Every push-to-main run now reclaims staging branches
+        # whose content is fully landed in main:
+        #   landed = git cherry against this run's main tip reports no '+'
+        #   commit — merge-landed heads are ancestors; squash-landed heads
+        #   are patch-id-equivalent to the squashed commit (the v0.13.13
+        #   staging head was exactly this: tree-identical, not an ancestor).
+        # An in-flight branch (its bump commit not yet in main — including
+        # the branch THIS run's bump path just merged, which post-dates this
+        # run's pre-merge main tip) reads '+' and is kept; the next run's
+        # sweep reclaims it. Best-effort (continue-on-error + per-side
+        # warns): a cleanup hiccup must not redden a green release run — the
+        # daily 14-day stale-branch sweep remains the ultimate backstop.
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.apptoken.outputs.token }}
+          GITEA_URL: ${{ secrets.GITEA_URL }}
+          GITEA_REPO: ${{ secrets.GITEA_REPO }}
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          set -uo pipefail
+          GITEA_HOST="${GITEA_URL#https://}"
+          GITEA_REMOTE="https://x-access-token:${GITEA_TOKEN}@${GITEA_HOST}/$(echo "$GITEA_REPO" | sed 's#^/###').git"
+          REPO="$(echo "$GITEA_REPO" | sed 's#^/###')"
+          # Bounded: a pathological pile-up is the daily sweep's problem.
+          MAX_SWEEP=25
+          swept=0
+          # Delete helpers (the gitea leg copies the bump step's idempotent
+          # delete: token scheme, Basic fallback on 401, 404 = already gone).
+          del_github() {
+            git -c http.https://github.com/.extraheader= push \
+              "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+              --delete "refs/heads/$1"
+          }
+          del_gitea() {
+            local code
+            code=$(curl -sS --max-time 30 -o /tmp/gitea-sweep-del.json -w '%{http_code}' -X DELETE \
+              -H "Authorization: token ${GITEA_TOKEN}" \
+              "${GITEA_URL}/api/v1/repos/${REPO}/branches/$1")
+            if [ "$code" = "401" ]; then
+              code=$(curl -sS --max-time 30 -o /tmp/gitea-sweep-del.json -w '%{http_code}' -X DELETE \
+                -u "x-access-token:${GITEA_TOKEN}" \
+                "${GITEA_URL}/api/v1/repos/${REPO}/branches/$1")
+            fi
+            case "$code" in
+              200 | 204) echo "Deleted Gitea branch $1" ;;
+              404) echo "Gitea branch $1 not present — nothing to delete" ;;
+              *)
+                echo "      gitea API HTTP ${code} deleting $1: $(head -c 200 /tmp/gitea-sweep-del.json 2>/dev/null)" >&2
+                return 1
+                ;;
+            esac
+          }
+          # sweep_side <side-name> <remote-url> <delete-helper> — lists
+          # release/bump-* on ONE remote, fetches each head FROM THAT SIDE
+          # (the mirror can lag GitHub; each side decides on its own head),
+          # and deletes it when git cherry says fully landed in main.
+          sweep_side() {
+            local side="$1" url="$2" deleter="$3" listing branch sha out rc
+            listing="$(git ls-remote --heads "$url" 'refs/heads/release/bump-*' 2>/dev/null)" || {
+              echo "WARN: ${side} ls-remote failed — skipping this side (the daily sweep is the backstop)" >&2
+              return 0
+            }
+            if [ -n "$listing" ] && [ "$(printf '%s\n' "$listing" | wc -l)" -gt "$MAX_SWEEP" ]; then
+              echo "WARN: ${side} lists more than ${MAX_SWEEP} release/bump-* branches — sweeping the first ${MAX_SWEEP}" >&2
+              listing="$(printf '%s\n' "$listing" | head -n "$MAX_SWEEP")"
+            fi
+            [ -n "$listing" ] || return 0
+            while read -r sha branch; do
+              [ -n "${branch:-}" ] || continue
+              branch="${branch#refs/heads/}"
+              if ! git fetch --no-tags "$url" "+refs/heads/${branch}:refs/sweep/${side}" 2>/dev/null; then
+                echo "WARN: fetch of ${side}:${branch} failed — keeping (the daily sweep is the backstop)" >&2
+                continue
+              fi
+              rc=0
+              out="$(git cherry "$GITHUB_SHA" "refs/sweep/${side}" 2>/dev/null)" || rc=$?
+              if [ "$rc" != 0 ]; then
+                echo "WARN: git cherry failed on ${side}:${branch} — keeping" >&2
+                continue
+              fi
+              case "$out" in
+                *'+'*)
+                  echo "Keeping ${side}:${branch} @ ${sha:0:8} — not fully landed in main (in-flight bump or unmerged PR)"
+                  continue
+                  ;;
+              esac
+              echo "Landed ${side}:${branch} @ ${sha:0:8} — deleting"
+              if "$deleter" "$branch"; then
+                swept=$((swept+1))
+              else
+                echo "WARN: delete of ${side}:${branch} failed (it may already be gone) — the daily sweep is the backstop" >&2
+              fi
+            done <<< "$listing"
+          }
+          sweep_side github origin del_github
+          sweep_side gitea "$GITEA_REMOTE" del_gitea
+          echo "Staging-branch sweep done — ${swept} branch(es) deleted"
