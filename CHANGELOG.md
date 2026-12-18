@@ -9,6 +9,37 @@ is committed normally in `vreckan`. The changelog is the authoritative
 record of what shipped in each release — see
 [`docs/release.md`](./docs/release.md) for the conventions.
 
+## 2026-12-11 — v0.13.13: stop leaves no host residue — the ephemeral skeleton is staged at the server-side path (ANT-1728)
+
+- **Stopping a session no longer leaves residue in the host-side
+  ephemeral (cleanroom) tree.** The catalog pre-creates the ephemeral
+  home skeleton (`Desktop`/`files`) at launch, and the stop-path
+  cleanup logs its failures instead of passing over them silently.
+  The skeleton is staged at the **server-side** `host_mount_path` —
+  the raw path as the server container itself sees it — rather than
+  the daemon-side translated bind source: the prefix map derived from
+  the server's own mounts maps that path onto exactly the host
+  directory the daemon mounts, and it is the same path
+  `cleanup_ephemeral` removes on stop. Before the fix, a containerized
+  server (the CI shape) staged the skeleton inside its own
+  filesystem, the runtime then auto-created the nested shared-files
+  destination root:root inside the home bind, the unprivileged server
+  could not remove it on stop, and `vreckan_ephemeral/<uuid>/Desktop/files`
+  survived as host residue. Verified with a CI-faithful repro (uid-1000
+  server container, docker socket, user-defined network): pre-fix
+  reproduces the residue (daemon-created root:root Desktop, EACCES on
+  cleanup), post-fix the residue test plus the full docker suite pass
+  with none (PR #367). Runtime-shape fix: the same binary name, the
+  same API surface, the same `VRECKAN_*` environment variables —
+  operator-transparent.
+- Also in this release's range (ops/CI tooling and docs — no runtime
+  change): `scripts/gc-workspace-sessions.sh` reclaims dangling
+  anonymous docker volumes in the daily GC (ANT-1724, PR #366); the
+  bump-workflow settle/confirm guard is extracted to
+  `scripts/wait-mergeable-guard.sh` (ANT-1710, PR #364); the weekly
+  docs freshness pass backfills the v0.13.6–v0.13.12 changelog
+  entries and syncs the site release line (ANT-1718, PR #365).
+
 ## 2026-12-10 — v0.13.12: per-build runtime cache-bust arg closes the stale-apt-layer residual class (ANT-1703)
 
 - **The Dockerfile gained a per-build runtime cache-bust `ARG`** (PR #362;
