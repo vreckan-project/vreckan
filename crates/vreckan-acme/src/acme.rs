@@ -163,9 +163,17 @@ impl DnsProviderRegistry {
     }
 }
 
+/// Minimum delay between TXT record creation and the first propagation
+/// query / challenge submit (board direction on ANT-2075, 2026-12-22 MST).
+/// Polling alone with a short interval does not satisfy this: the floor is
+/// 60 s even when a resolver answers immediately. This is a hardcoded
+/// production constant (no settings/DB knob); tests inject a smaller value
+/// via `with_observer`.
+pub const DEFAULT_MIN_PROPAGATION_DELAY: Duration = Duration::from_secs(60);
+
 /// Default propagation policy: authoritative quorum `All`, at least one of
-/// 1.1.1.1 / 8.8.8.8 recursive, 5 s poll, 300 s budget (matches the fork's
-/// `PropagationPolicyV2` defaults except the recursive set).
+/// 1.1.1.1 / 8.8.8.8 recursive, 5 s poll, 300 s budget measured from record
+/// creation (the 60 s floor above counts against the budget).
 pub fn default_propagation_policy() -> PropagationPolicyV2 {
     PropagationPolicyV2::from_config(
         Quorum::All,
@@ -236,13 +244,16 @@ fn should_retry_dns_validation(
 /// recursive quorum via the fork's propagation observer) before the fork
 /// submits the challenge — the previous no-op `present()` submitted ~46 ms
 /// after record creation, before Let's Encrypt's resolver could see it
-/// (ANT-2078). The wait degrades to "submit anyway" on observer errors,
+/// (ANT-2078). A 60 s minimum delay (`DEFAULT_MIN_PROPAGATION_DELAY`) from
+/// record creation gates the first visibility query, then polling runs up to
+/// the 300 s budget. The wait degrades to "submit anyway" on observer errors,
 /// infrastructure-only recursive failures, or budget exhaustion.
 pub struct VreckanDns01Solver {
     registry: Arc<DnsProviderRegistry>,
     pending: Mutex<Vec<PendingDnsRecord>>,
     observer: Option<Arc<dyn DnsPropagationObserver>>,
     max_wait: Duration,
+    min_delay: Duration,
 }
 
 #[derive(Clone)]
@@ -252,18 +263,27 @@ struct PendingDnsRecord {
     record_id: String,
     value: String,
     observed: bool,
+    created_at: std::time::Instant,
 }
 
 impl VreckanDns01Solver {
     pub fn new(registry: Arc<DnsProviderRegistry>) -> Self {
-        Self::with_observer(registry, None, default_propagation_policy().max_wait)
+        Self::with_observer(
+            registry,
+            None,
+            default_propagation_policy().max_wait,
+            DEFAULT_MIN_PROPAGATION_DELAY,
+        )
     }
 
     /// Solver with an explicit observer (tests inject `FakePropagationObserver`).
+    /// `min_delay` is the propagation floor from record creation to the first
+    /// visibility query; `max_wait` is the total budget from creation.
     pub fn with_observer(
         registry: Arc<DnsProviderRegistry>,
         observer: Option<Arc<dyn DnsPropagationObserver>>,
         max_wait: Duration,
+        min_delay: Duration,
     ) -> Self {
         let observer = match observer {
             Some(o) => Some(o),
@@ -285,6 +305,7 @@ impl VreckanDns01Solver {
             pending: Mutex::new(Vec::new()),
             observer,
             max_wait,
+            min_delay,
         }
     }
 
@@ -297,7 +318,18 @@ impl VreckanDns01Solver {
             record_name: record.name.clone(),
             value_hash: txt_value_hash(&record.value),
         };
-        let start = std::time::Instant::now();
+        // 60 s floor (DEFAULT_MIN_PROPAGATION_DELAY in production): never
+        // query for visibility — or submit — before it elapses from record
+        // creation, even if a resolver would answer immediately.
+        if let Some(remaining) = self.min_delay.checked_sub(record.created_at.elapsed()) {
+            if !remaining.is_zero() {
+                info!(
+                    "DNS-01 waiting {:?} propagation floor for {}",
+                    remaining, record.name
+                );
+                tokio::time::sleep(remaining).await;
+            }
+        }
         loop {
             match observer.observe(&expected).await {
                 Ok(report) => {
@@ -319,7 +351,7 @@ impl VreckanDns01Solver {
                         }
                         return;
                     }
-                    if start.elapsed() >= self.max_wait {
+                    if record.created_at.elapsed() >= self.max_wait {
                         warn!(
                             "DNS-01 propagation budget ({:?}) exhausted for {}, submitting anyway",
                             self.max_wait, record.name
@@ -384,6 +416,7 @@ impl ChallengeSolver for VreckanDns01Solver {
                 record_id,
                 value,
                 observed: false,
+                created_at: std::time::Instant::now(),
             });
         info!("DNS-01 record created: {target}");
         Ok(())
@@ -1259,8 +1292,12 @@ mod tests {
         let (registry, provider) = recording_registry();
         let observer: Arc<dyn DnsPropagationObserver> =
             Arc::new(acmex::dns::propagation::FakePropagationObserver::all_matched());
-        let mut solver =
-            VreckanDns01Solver::with_observer(registry, Some(observer), Duration::from_secs(5));
+        let mut solver = VreckanDns01Solver::with_observer(
+            registry,
+            Some(observer),
+            Duration::from_secs(5),
+            Duration::ZERO,
+        );
         solver
             .prepare(
                 &test_challenge(),
@@ -1281,9 +1318,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn present_enforces_min_propagation_delay_before_first_query() {
+        // Fake observer matches immediately, so any elapsed time in present()
+        // is the floor itself — production uses 60 s, tests use 200 ms.
+        let (registry, _provider) = recording_registry();
+        let observer: Arc<dyn DnsPropagationObserver> =
+            Arc::new(acmex::dns::propagation::FakePropagationObserver::all_matched());
+        let mut solver = VreckanDns01Solver::with_observer(
+            registry,
+            Some(observer),
+            Duration::from_secs(5),
+            Duration::from_millis(200),
+        );
+        solver
+            .prepare(
+                &test_challenge(),
+                &Identifier::try_dns("example.com").unwrap(),
+                "token.auth",
+            )
+            .await
+            .unwrap();
+        let start = std::time::Instant::now();
+        solver.present().await.unwrap();
+        assert!(
+            start.elapsed() >= Duration::from_millis(200),
+            "present returned after {:?}, before the propagation floor",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn production_min_propagation_delay_is_60s() {
+        assert_eq!(DEFAULT_MIN_PROPAGATION_DELAY, Duration::from_secs(60));
+    }
+
+    #[tokio::test]
     async fn present_with_no_observer_is_immediate() {
         let (registry, _provider) = recording_registry();
-        let mut solver = VreckanDns01Solver::with_observer(registry, None, Duration::from_secs(5));
+        let mut solver = VreckanDns01Solver::with_observer(
+            registry,
+            None,
+            Duration::from_secs(5),
+            Duration::ZERO,
+        );
         solver
             .prepare(
                 &test_challenge(),
