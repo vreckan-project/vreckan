@@ -49,9 +49,12 @@ time).
 
 For local vreckan-rust work (build / test / run / debug), use the prebuilt
 build/work image `repo.vreckanproject.com/vreckan/vreckan-base-build:latest`
-(Rust 1.99 toolchain, `-sys` build deps, sccache, warm dependency cache —
-see the `vreckan-workflow` repo, `images/vreckan-base-build/README.md`)
-instead of assembling a toolchain on the host or inside the workspace.
+(Rust 1.100.1 toolchain — ANT-2064, the 2026-12-22 bake; `-sys` build
+deps, sccache, warm dependency cache — see the `vreckan-workflow` repo,
+`images/vreckan-base-build/README.md`)
+instead of assembling a toolchain on the host or inside the workspace. The
+channel pin lives in `rust-toolchain.toml` (channel `1.100.1`, ANT-2064);
+rustup resolves it in-checkout against the image's baked toolchain.
 
 **Bind-mount form (ANT-343).** The docker daemon resolves `-v` source paths
 in the **host** namespace. In the agent-container layout the live Paperclip
