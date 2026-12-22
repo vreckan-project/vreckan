@@ -20,27 +20,34 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
-use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use serde_json::{Value, json};
+use base64::Engine as _;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
+use acmex::crypto::{KeyPairGenerator, KeyType};
+use acmex::dns::propagation::{
+    DnsPropagationObserver, ExpectedTxt, HickoryPropagationObserver, PropagationPolicyV2,
+    PropagationReport, ResponseKind,
+};
 use acmex::dns::providers::cloudflare::CloudFlareConfig;
 use acmex::dns::providers::digitalocean::DigitalOceanConfig;
 use acmex::dns::providers::linode::LinodeConfig;
 use acmex::dns::providers::route53::Route53Config;
+use acmex::dns::record::txt_value_hash;
+use acmex::dns::zone::HickoryZoneResolver;
+use acmex::domain::Quorum;
 use acmex::{
-    AcmeClient, AcmeConfig, AlibabaCloudDnsProvider, AzureDnsProvider, CAConfig, Challenge,
-    ChallengeSolver, ChallengeSolverRegistry, ChallengeType, CertificateAuthority,
-    CloudFlareDnsProvider, ClouDnsProvider, Contact, DigitalOceanDnsProvider, DnsProvider,
-    Environment, GodaddyDnsProvider, GoogleCloudDnsProvider, Http01Solver,
-    HuaweiCloudDnsProvider, Identifier, KeyPair, LinodeDnsProvider, Route53DnsProvider,
-    TencentCloudDnsProvider,
+    AcmeClient, AcmeConfig, AlibabaCloudDnsProvider, AzureDnsProvider, CAConfig,
+    CertificateAuthority, Challenge, ChallengeSolver, ChallengeSolverRegistry, ChallengeType,
+    ClouDnsProvider, CloudFlareDnsProvider, Contact, DigitalOceanDnsProvider, DnsProvider,
+    Environment, GodaddyDnsProvider, GoogleCloudDnsProvider, Http01Solver, HuaweiCloudDnsProvider,
+    Identifier, KeyPair, LinodeDnsProvider, Route53DnsProvider, TencentCloudDnsProvider,
 };
-use acmex::crypto::{KeyPairGenerator, KeyType};
 
 /// ACME directory URLs per CA, resolved through acmex's CA table so the
 /// endpoints track upstream (Let's Encrypt production/staging, ZeroSSL's
@@ -54,7 +61,11 @@ pub fn ca_directory(ca: &str, staging: bool) -> String {
         // Any other value is treated as a full custom directory URL.
         other => return other.to_string(),
     };
-    let environment = if staging { Environment::Staging } else { Environment::Production };
+    let environment = if staging {
+        Environment::Staging
+    } else {
+        Environment::Production
+    };
     match CAConfig::new(authority, environment).directory_url() {
         Ok(url) => url,
         Err(e) => {
@@ -73,7 +84,11 @@ pub const KNOWN_CA_IDS: &[&str] = &["letsencrypt", "zerossl", "google", "google-
 /// `allow_http_ca` explicitly opts in to plaintext `http://` (which would
 /// expose the account-key JWSes and CA responses in transit). Fails before
 /// any network I/O so a misconfigured CA never leaks to the wire.
-pub fn resolve_ca_directory(ca: &str, staging: bool, allow_http_ca: bool) -> Result<String, String> {
+pub fn resolve_ca_directory(
+    ca: &str,
+    staging: bool,
+    allow_http_ca: bool,
+) -> Result<String, String> {
     if KNOWN_CA_IDS.contains(&ca.trim().to_ascii_lowercase().as_str()) {
         return Ok(ca_directory(ca, staging));
     }
@@ -115,8 +130,7 @@ impl DnsProviderRegistry {
     }
 
     pub fn insert(&mut self, zone: &str, provider: Arc<dyn DnsProvider>) {
-        self.providers
-            .insert(normalize_name(zone), provider);
+        self.providers.insert(normalize_name(zone), provider);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -149,13 +163,86 @@ impl DnsProviderRegistry {
     }
 }
 
+/// Default propagation policy: authoritative quorum `All`, at least one of
+/// 1.1.1.1 / 8.8.8.8 recursive, 5 s poll, 300 s budget (matches the fork's
+/// `PropagationPolicyV2` defaults except the recursive set).
+pub fn default_propagation_policy() -> PropagationPolicyV2 {
+    PropagationPolicyV2::from_config(
+        Quorum::All,
+        vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()],
+        Quorum::AtLeast(1),
+        Duration::from_secs(300),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    )
+}
+
+/// Whether a propagation report may proceed to challenge submit. Accepts a
+/// reached quorum, or — when the authoritative quorum is reached but every
+/// recursive answer is an infrastructure error (Timeout/ServFail, never a
+/// definitive NoData/NxDomain) — drops the recursive requirement: a dead
+/// public resolver must not stall issuance for the full budget.
+fn propagation_accepted(report: &PropagationReport) -> bool {
+    if report.quorum_reached {
+        return true;
+    }
+    if report.authoritative.is_empty() && report.recursive.is_empty() {
+        return true; // nothing to observe; caller logs and proceeds
+    }
+    report.authoritative_quorum_reached
+        && !report.recursive.is_empty()
+        && report.recursive.iter().all(|o| {
+            matches!(
+                o.response_kind,
+                ResponseKind::Timeout | ResponseKind::ServFail
+            )
+        })
+}
+
+/// Whether a DNS-validation failure is worth a fresh order. Only an
+/// `invalid` order (the CA rejected validation, e.g. TXT not yet visible)
+/// is retried; other errors (transport, rate limit, config) are not.
+fn should_retry_dns_validation(
+    error: &acmex::error::AcmeError,
+    attempt: usize,
+) -> Option<Duration> {
+    const MAX_ATTEMPTS: usize = 3;
+    if attempt >= MAX_ATTEMPTS - 1 {
+        return None;
+    }
+    match error {
+        acmex::error::AcmeError::Order { status, detail } => {
+            let invalid = detail.trim().eq_ignore_ascii_case("invalid")
+                || status.to_ascii_lowercase().contains("invalid");
+            if invalid {
+                Some(match attempt {
+                    0 => Duration::from_secs(5),
+                    _ => Duration::from_secs(15),
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// A DNS-01 challenge solver that routes each identifier to the
 /// [`DnsProvider`] owning its zone. Unlike acmex's built-in `Dns01Solver`
 /// (which is scoped to a single fixed domain), this handles multi-domain and
 /// wildcard orders, and supports any number of configured providers.
+///
+/// `present()` waits for the created TXT to propagate (authoritative +
+/// recursive quorum via the fork's propagation observer) before the fork
+/// submits the challenge — the previous no-op `present()` submitted ~46 ms
+/// after record creation, before Let's Encrypt's resolver could see it
+/// (ANT-2078). The wait degrades to "submit anyway" on observer errors,
+/// infrastructure-only recursive failures, or budget exhaustion.
 pub struct VreckanDns01Solver {
     registry: Arc<DnsProviderRegistry>,
     pending: Mutex<Vec<PendingDnsRecord>>,
+    observer: Option<Arc<dyn DnsPropagationObserver>>,
+    max_wait: Duration,
 }
 
 #[derive(Clone)]
@@ -164,13 +251,91 @@ struct PendingDnsRecord {
     name: String,
     record_id: String,
     value: String,
+    observed: bool,
 }
 
 impl VreckanDns01Solver {
     pub fn new(registry: Arc<DnsProviderRegistry>) -> Self {
+        Self::with_observer(registry, None, default_propagation_policy().max_wait)
+    }
+
+    /// Solver with an explicit observer (tests inject `FakePropagationObserver`).
+    pub fn with_observer(
+        registry: Arc<DnsProviderRegistry>,
+        observer: Option<Arc<dyn DnsPropagationObserver>>,
+        max_wait: Duration,
+    ) -> Self {
+        let observer = match observer {
+            Some(o) => Some(o),
+            None => {
+                let policy = default_propagation_policy();
+                match HickoryZoneResolver::from_system()
+                    .and_then(|zone| HickoryPropagationObserver::new(Arc::new(zone), policy))
+                {
+                    Ok(o) => Some(Arc::new(o) as Arc<dyn DnsPropagationObserver>),
+                    Err(e) => {
+                        warn!("DNS-01 propagation observer unavailable ({e}); challenges will submit without a propagation wait");
+                        None
+                    }
+                }
+            }
+        };
         Self {
             registry,
             pending: Mutex::new(Vec::new()),
+            observer,
+            max_wait,
+        }
+    }
+
+    async fn wait_for_record(&self, record: &PendingDnsRecord) {
+        let Some(observer) = &self.observer else {
+            return;
+        };
+        let expected = ExpectedTxt {
+            provider_id: None,
+            record_name: record.name.clone(),
+            value_hash: txt_value_hash(&record.value),
+        };
+        let start = std::time::Instant::now();
+        loop {
+            match observer.observe(&expected).await {
+                Ok(report) => {
+                    if propagation_accepted(&report) {
+                        if report.quorum_reached {
+                            info!(
+                                "DNS-01 TXT propagated: {} (auth {}/{}, recursive {}/{})",
+                                record.name,
+                                report.matched_authoritative(),
+                                report.authoritative.len(),
+                                report.matched_recursive(),
+                                report.recursive.len()
+                            );
+                        } else {
+                            warn!(
+                                "DNS-01 propagation degraded, submitting anyway: {} (quorum_reached={}, auth_quorum={}, recursive={:?})",
+                                record.name, report.quorum_reached, report.authoritative_quorum_reached, report.recursive.len()
+                            );
+                        }
+                        return;
+                    }
+                    if start.elapsed() >= self.max_wait {
+                        warn!(
+                            "DNS-01 propagation budget ({:?}) exhausted for {}, submitting anyway",
+                            self.max_wait, record.name
+                        );
+                        return;
+                    }
+                    tokio::time::sleep(observer.poll_interval(None)).await;
+                }
+                Err(e) => {
+                    warn!(
+                        "DNS-01 propagation observer error for {} ({e}); submitting anyway",
+                        record.name
+                    );
+                    return;
+                }
+            }
         }
     }
 }
@@ -199,31 +364,52 @@ impl ChallengeSolver for VreckanDns01Solver {
         let target = dns.base_name().to_string();
         let name = format!("_acme-challenge.{target}");
 
-        let provider = self
-            .registry
-            .get(&target)
-            .ok_or_else(|| acmex::error::AcmeError::Configuration(format!(
+        let provider = self.registry.get(&target).ok_or_else(|| {
+            acmex::error::AcmeError::Configuration(format!(
                 "no DNS provider configured for zone `{target}` (configured: {:?})",
                 self.registry.zones()
-            )))?;
+            ))
+        })?;
 
         let digest = Sha256::digest(key_authorization.as_bytes());
         let value = URL_SAFE_NO_PAD.encode(digest);
 
         let record_id = provider.create_txt_record(&name, &value).await?;
-        self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(
-            PendingDnsRecord {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(PendingDnsRecord {
                 target: target.clone(),
                 name,
                 record_id,
                 value,
-            },
-        );
+                observed: false,
+            });
         info!("DNS-01 record created: {target}");
         Ok(())
     }
 
     async fn present(&self) -> acmex::error::Result<()> {
+        // Wait for each not-yet-observed TXT to propagate before the fork
+        // submits the challenge (ANT-2078). Repeat present() calls only
+        // re-wait records that are still unobserved.
+        let unobserved: Vec<PendingDnsRecord> = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|r| !r.observed)
+            .cloned()
+            .collect();
+        for record in &unobserved {
+            self.wait_for_record(record).await;
+            self.pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter_mut()
+                .filter(|r| r.name == record.name && r.value == record.value)
+                .for_each(|r| r.observed = true);
+        }
         Ok(())
     }
 
@@ -286,7 +472,9 @@ fn jstr<'a>(v: &'a Value, key: &str) -> &'a str {
 
 /// Build the DNS provider registry from settings. Only the selected provider
 /// is instantiated; its zone is registered under the primary domain.
-pub async fn build_provider_registry(cfg: &AcmeDnsConfig<'_>) -> Result<Arc<DnsProviderRegistry>, String> {
+pub async fn build_provider_registry(
+    cfg: &AcmeDnsConfig<'_>,
+) -> Result<Arc<DnsProviderRegistry>, String> {
     let mut reg = DnsProviderRegistry::new();
     let pc = cfg.provider_config;
     match cfg.provider.to_ascii_lowercase().as_str() {
@@ -539,10 +727,9 @@ pub(crate) fn write_owner_only(path: &str, pem: &str) -> std::io::Result<()> {
                 .truncate(true)
                 .open(path)?;
             file.write_all(pem.as_bytes())?;
-            if let Err(c) = std::fs::set_permissions(
-                path,
-                std::os::unix::fs::PermissionsExt::from_mode(0o600),
-            ) {
+            if let Err(c) =
+                std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            {
                 warn!("could not tighten {path} to 0600: {c}");
             }
             Ok(())
@@ -579,7 +766,11 @@ pub async fn load_or_create_account_key(dir: &str) -> Result<KeyPair, String> {
             ),
         }
     }
-    let kp = KeyPair(KeyPairGenerator::ecdsa_p256().generate().map_err(|e| e.to_string())?);
+    let kp = KeyPair(
+        KeyPairGenerator::ecdsa_p256()
+            .generate()
+            .map_err(|e| e.to_string())?,
+    );
     if let Some(parent) = std::path::Path::new(&path).parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -621,6 +812,18 @@ pub struct AcmeIssueResult {
     pub key_pem: Option<String>,
 }
 
+/// Delete challenge state from every registered solver. Errors are logged
+/// and never mask the issuance outcome (ANT-2078).
+async fn cleanup_solvers(registry: &mut ChallengeSolverRegistry) {
+    for challenge_type in registry.supported_types() {
+        if let Some(solver) = registry.get_mut(challenge_type) {
+            if let Err(e) = solver.cleanup().await {
+                warn!("ACME solver cleanup failed for {challenge_type:?}: {e}");
+            }
+        }
+    }
+}
+
 /// Run a full ACME order: register/reuse the account, create the order, and
 /// fulfil the chosen challenge. On success the issued certificate chain and
 /// private key are carried back in the result (for the caller to persist to
@@ -645,7 +848,13 @@ pub async fn issue_certificate(args: &IssueArgs<'_>) -> AcmeIssueResult {
             k
         }
         Err(e) => {
-            return AcmeIssueResult { ok: false, logs: logs.join("\n"), error: Some(e), cert_pem: None, key_pem: None };
+            return AcmeIssueResult {
+                ok: false,
+                logs: logs.join("\n"),
+                error: Some(e),
+                cert_pem: None,
+                key_pem: None,
+            };
         }
     };
 
@@ -687,13 +896,38 @@ pub async fn issue_certificate(args: &IssueArgs<'_>) -> AcmeIssueResult {
         log!("Using HTTP-01 challenge solver.");
     } else {
         registry.register(VreckanDns01Solver::new(args.registry.clone()));
-        log!("Using DNS-01 challenge solver (provider: {}).", args.provider);
+        log!(
+            "Using DNS-01 challenge solver (provider: {}).",
+            args.provider
+        );
     }
 
-    match client
-        .issue_certificate(args.domains.clone(), &mut registry)
-        .await
-    {
+    // The fork's issue_order never calls solver cleanup, so delete challenge
+    // TXT records ourselves after every attempt (success or terminal
+    // failure) and on every retry before a fresh order (ANT-2078).
+    let mut attempt = 0usize;
+    let outcome = loop {
+        match client
+            .issue_certificate(args.domains.clone(), &mut registry)
+            .await
+        {
+            Ok(bundle) => break Ok(bundle),
+            Err(e) => {
+                cleanup_solvers(&mut registry).await;
+                match should_retry_dns_validation(&e, attempt) {
+                    Some(backoff) => {
+                        attempt += 1;
+                        log!("DNS-01 validation failed (attempt {attempt}); retrying in {backoff:?}.");
+                        tokio::time::sleep(backoff).await;
+                    }
+                    None => break Err(e),
+                }
+            }
+        }
+    };
+    cleanup_solvers(&mut registry).await;
+
+    match outcome {
         Ok(bundle) => {
             // Capture the bundle in memory: the config DB is the authoritative
             // store (persisted by the caller), so even if the on-disk mirror
@@ -721,7 +955,13 @@ pub async fn issue_certificate(args: &IssueArgs<'_>) -> AcmeIssueResult {
                 log!("Certificate mirror written to {cert_path} (key {key_path}).");
             }
             log!("Issuance completed for {}.", args.domains.join(", "));
-            AcmeIssueResult { ok: true, logs: logs.join("\n"), error: None, cert_pem: Some(cert_pem), key_pem: Some(key_pem) }
+            AcmeIssueResult {
+                ok: true,
+                logs: logs.join("\n"),
+                error: None,
+                cert_pem: Some(cert_pem),
+                key_pem: Some(key_pem),
+            }
         }
         Err(e) => {
             warn!("ACME issuance failed: {e}");
@@ -884,9 +1124,14 @@ mod tests {
         // A key left world-readable by an older version (write at umask, no
         // chmod).
         std::fs::write(&path, "OLD").unwrap();
-        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+            .unwrap();
         write_owner_only(path.to_str().unwrap(), "NEW").unwrap();
-        assert_eq!(file_mode(&path), 0o600, "replacement must re-tighten to 0600");
+        assert_eq!(
+            file_mode(&path),
+            0o600,
+            "replacement must re-tighten to 0600"
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "NEW");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -894,14 +1139,20 @@ mod tests {
     #[tokio::test]
     async fn load_or_create_account_key_fresh_key_lands_0600() {
         let dir = temp_acme_dir();
-        let kp = load_or_create_account_key(dir.to_str().unwrap()).await.unwrap();
+        let kp = load_or_create_account_key(dir.to_str().unwrap())
+            .await
+            .unwrap();
         assert_eq!(
             KeyType::for_key_pair(&kp.0).unwrap(),
             KeyType::EcdsaP256,
             "new account key must be ECDSA P-256"
         );
         let key = account_key_path(dir.to_str().unwrap());
-        assert_eq!(file_mode(std::path::Path::new(&key)), 0o600, "account key must land 0600");
+        assert_eq!(
+            file_mode(std::path::Path::new(&key)),
+            0o600,
+            "account key must land 0600"
+        );
         // Round-trip: the persisted key reloads and is the same key.
         let reloaded = KeyPair::load_from_file(&key).unwrap();
         assert_eq!(reloaded.serialize_pem(), kp.serialize_pem());
@@ -915,14 +1166,21 @@ mod tests {
         // Seed a world-readable Ed25519 key (the pre-fix shape).
         let ed = KeyPair(KeyPairGenerator::ed25519().generate().unwrap());
         ed.save_to_file(&key).unwrap();
-        std::fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
-        let kp = load_or_create_account_key(dir.to_str().unwrap()).await.unwrap();
+        std::fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+            .unwrap();
+        let kp = load_or_create_account_key(dir.to_str().unwrap())
+            .await
+            .unwrap();
         assert_eq!(
             KeyType::for_key_pair(&kp.0).unwrap(),
             KeyType::EcdsaP256,
             "wrong-type key must be replaced with ECDSA P-256"
         );
-        assert_eq!(file_mode(std::path::Path::new(&key)), 0o600, "replacement must land 0600");
+        assert_eq!(
+            file_mode(std::path::Path::new(&key)),
+            0o600,
+            "replacement must land 0600"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -944,5 +1202,163 @@ mod tests {
         assert_eq!(file_mode(std::path::Path::new(&cert_path)), 0o600);
         assert_eq!(file_mode(std::path::Path::new(&key_path)), 0o600);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- ANT-2078: propagation wait, TXT cleanup, DNS-validation retry ---
+
+    struct RecordingProvider {
+        deleted: Mutex<Vec<(String, String)>>,
+    }
+
+    #[async_trait]
+    impl DnsProvider for RecordingProvider {
+        async fn create_txt_record(
+            &self,
+            _domain: &str,
+            _value: &str,
+        ) -> acmex::error::Result<String> {
+            Ok("rec-1".to_string())
+        }
+        async fn delete_txt_record(
+            &self,
+            domain: &str,
+            record_id: &str,
+        ) -> acmex::error::Result<()> {
+            self.deleted
+                .lock()
+                .unwrap()
+                .push((domain.to_string(), record_id.to_string()));
+            Ok(())
+        }
+        async fn verify_record(&self, _domain: &str, _value: &str) -> acmex::error::Result<bool> {
+            Ok(true)
+        }
+    }
+
+    fn recording_registry() -> (Arc<DnsProviderRegistry>, Arc<RecordingProvider>) {
+        let mut reg = DnsProviderRegistry::new();
+        let provider = Arc::new(RecordingProvider {
+            deleted: Mutex::new(Vec::new()),
+        });
+        reg.insert("example.com", provider.clone());
+        (Arc::new(reg), provider)
+    }
+
+    fn test_challenge() -> Challenge {
+        serde_json::from_value(json!({
+            "type": "dns-01",
+            "url": "https://acme.example.invalid/challenge/1",
+            "status": "pending",
+            "token": "tok"
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn present_waits_for_propagation_then_cleanup_deletes_txt() {
+        let (registry, provider) = recording_registry();
+        let observer: Arc<dyn DnsPropagationObserver> =
+            Arc::new(acmex::dns::propagation::FakePropagationObserver::all_matched());
+        let mut solver =
+            VreckanDns01Solver::with_observer(registry, Some(observer), Duration::from_secs(5));
+        solver
+            .prepare(
+                &test_challenge(),
+                &Identifier::try_dns("example.com").unwrap(),
+                "token.auth",
+            )
+            .await
+            .unwrap();
+        solver.present().await.unwrap();
+        solver.cleanup().await.unwrap();
+        assert_eq!(
+            provider.deleted.lock().unwrap().clone(),
+            vec![(
+                "_acme-challenge.example.com".to_string(),
+                "rec-1".to_string()
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn present_with_no_observer_is_immediate() {
+        let (registry, _provider) = recording_registry();
+        let mut solver = VreckanDns01Solver::with_observer(registry, None, Duration::from_secs(5));
+        solver
+            .prepare(
+                &test_challenge(),
+                &Identifier::try_dns("example.com").unwrap(),
+                "token.auth",
+            )
+            .await
+            .unwrap();
+        solver.present().await.unwrap();
+    }
+
+    #[test]
+    fn should_retry_only_invalid_orders_within_budget() {
+        let invalid =
+            acmex::error::AcmeError::order("Order not ready after authorization", "invalid");
+        assert_eq!(
+            should_retry_dns_validation(&invalid, 0),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            should_retry_dns_validation(&invalid, 1),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(should_retry_dns_validation(&invalid, 2), None);
+        let pending =
+            acmex::error::AcmeError::order("Order not ready after authorization", "pending");
+        assert_eq!(should_retry_dns_validation(&pending, 0), None);
+        let other = acmex::error::AcmeError::protocol("boom");
+        assert_eq!(should_retry_dns_validation(&other, 0), None);
+    }
+
+    #[test]
+    fn propagation_accepted_degrades_on_recursive_infra_errors_only() {
+        let outcome = |matched: bool, kind: ResponseKind| acmex::dns::propagation::QueryOutcome {
+            server: "s".to_string(),
+            matched,
+            response_kind: kind,
+            ttl_secs: None,
+            error: None,
+        };
+        let base = |authoritative, recursive, auth_quorum, quorum| PropagationReport {
+            record_name: "_acme-challenge.example.com".to_string(),
+            value_hash: "h".to_string(),
+            authoritative,
+            recursive,
+            authoritative_quorum_reached: auth_quorum,
+            recursive_quorum_reached: false,
+            quorum_reached: quorum,
+        };
+        // Authoritative quorum reached; every recursive answer is an infra
+        // error (Timeout/ServFail) — degrade and submit anyway.
+        assert!(propagation_accepted(&base(
+            vec![outcome(true, ResponseKind::Matched)],
+            vec![
+                outcome(false, ResponseKind::Timeout),
+                outcome(false, ResponseKind::ServFail)
+            ],
+            true,
+            false,
+        )));
+        // A definitive NoData recursive answer is a real miss, not infra.
+        assert!(!propagation_accepted(&base(
+            vec![outcome(true, ResponseKind::Matched)],
+            vec![outcome(false, ResponseKind::NoData)],
+            true,
+            false,
+        )));
+        // Authoritative quorum not reached: never degrade.
+        assert!(!propagation_accepted(&base(
+            vec![outcome(false, ResponseKind::NoData)],
+            vec![outcome(false, ResponseKind::Timeout)],
+            false,
+            false,
+        )));
+        // Quorum reached: accept outright.
+        assert!(propagation_accepted(&base(vec![], vec![], true, true)));
     }
 }
