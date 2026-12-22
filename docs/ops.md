@@ -170,7 +170,7 @@ docker build -t vreckan .   # multi-stage: pinned vreckan-base-build image → d
 The `Dockerfile` is multi-stage:
 
 - **Build stage** — the pinned `repo.vreckanproject.com/vreckan/vreckan-base-build`
-  image (built on `rust:1.99-slim`, Debian trixie; see §3.5 — it bakes the
+  image (built on `rust:1.100.1-slim`, Debian trixie; see §3.5 — it bakes the
   toolchain, the `-sys` build deps, sccache, and a warm dependency cache):
   `cargo build --release` with BuildKit cargo-cache mounts.
 - **System deps in the base image** — `linux-libc-dev` (kernel UAPI headers
@@ -352,7 +352,7 @@ for admins.
 
 `.base-image-digest` records the digest of the **build** base image
 (`repo.vreckanproject.com/vreckan/vreckan-base-build`, the self-contained
-build/work image built on `rust:1.99-slim`), and the `Dockerfile` build
+build/work image built on `rust:1.100.1-slim`), and the `Dockerfile` build
 stage pins that same digest — the `FROM` line references
 `vreckan-base-build@<digest>`, not the mutable `:latest` tag, so a re-bake
 cannot swap the compiler toolchain under an image build without a visible,
