@@ -9,6 +9,28 @@ is committed normally in `vreckan`. The changelog is the authoritative
 record of what shipped in each release — see
 [`docs/release.md`](./docs/release.md) for the conventions.
 
+## 2026-12-22 — base-image bump: toolchain move to Rust 1.100.1 (ANT-2064)
+
+- **The build base advanced to the 2026-12-22 bake**
+  (`vreckan-base-build` `sha256:07ae64d64b8f…` →
+  `sha256:f60f1f39b254…`; `.base-image-digest` and the `Dockerfile`
+  build-stage `FROM` re-pointed together, ANT-2064). The re-bake carries
+  the **toolchain move 1.99.1 → 1.100.1**: the pin in
+  `rust-toolchain.toml` moved in PR #372 (merged 2026-12-22) and the
+  on-demand bake read it from the mirror; the parent `rust:1.99.1-slim`
+  (`sha256:f6c4a35d…`) is replaced by `rust:1.100.1-slim`
+  (`sha256:bdf548b9…`), and the baked toolchain verifies in-image as
+  `rustc 1.100.1 (20ddd0171 2026-11-25)` (clippy 0.1.100). **No
+  dependency move** — `vreckan.dep-digest` stays `a8d47b94…`, the same
+  warmed crates.io cache as the 2026-12-09 bake; the lockfile's
+  workspace-member version lines are normalized away by the dep-hash.
+  The bake carries workflow `main` at `vreckan.workflow-sha`
+  `f699dbdc…` (which includes the base-build workflow's toolchain-pin
+  alignment, vreckan-workflow PR #292) and `vreckan.source-sha`
+  `1946f1a2…` (the pin merge). The no-baked-`CARGO_BUILD_JOBS` caveat
+  keeps standing (ANT-1040) — ad-hoc `docker run` dev sessions should
+  keep passing `-e CARGO_BUILD_JOBS=4`.
+
 ## 2026-12-11 — v0.13.13: stop leaves no host residue — the ephemeral skeleton is staged at the server-side path (ANT-1728)
 
 - **Stopping a session no longer leaves residue in the host-side
