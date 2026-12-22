@@ -11,10 +11,14 @@
 #     this file selects the pinned toolchain, independent of whatever the
 #     image's default happens to be.
 #
-# The pin matches the toolchain the CI baseline was measured on (rustc
-# 1.99.1, ANT-766) and the current `vreckan-base-build:latest` bake
-# (verified 2026-11-03). Bump the channel here and re-bake the image
-# (dispatch `build-base-build`); everything downstream follows the pin.
+# A pin move is only half the job: the `vreckan-base-build` bake and the
+# `.base-image-digest` re-pin must follow (dispatch `build-base-build`
+# after the pin merges), and the CI test baseline gets re-measured on the
+# new toolchain — the ANT-1839 792-tests/64-suites baseline was measured
+# on 1.99.1. ANT-2064 moved the pin 1.99.1 -> 1.100.1 on 2026-12-22
+# (monthly tooling audit ANT-2061) and tracks that chain. Bump the
+# channel here and re-bake the image (dispatch `build-base-build`);
+# everything downstream follows the pin.
 [toolchain]
-channel = "1.99.1"
+channel = "1.100.1"
 components = ["clippy", "rustfmt"]
