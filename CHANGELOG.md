@@ -9,6 +9,21 @@ is committed normally in `vreckan`. The changelog is the authoritative
 record of what shipped in each release — see
 [`docs/release.md`](./docs/release.md) for the conventions.
 
+## 2026-12-24 — base-image bump
+
+- **The build base advanced to the 2026-12-24 bake**
+  (`vreckan-base-build` `sha256:f60f1f39b254…` →
+  `sha256:32d9c63ca540…`; `.base-image-digest` and the `Dockerfile`
+  build-stage `FROM` re-pointed together, ANT-277). The re-bake was
+  built 2026-12-24 on `vreckan.source-sha` `d328da9d…` (current
+  `main`) and carries the same toolchain and dependency cache as the
+  2026-12-22 bake: `vreckan.rust-version` `1.100.1` and
+  `vreckan.dep-digest` `a8d47b94…` are unchanged, so this is a
+  re-bake of the pinned base rather than a toolchain or dependency
+  move. No source changes landed since `v0.13.16`, so this entry
+  covers the base re-point only; the version number is assigned by
+  the per-push source gate on merge.
+
 ## 2026-12-22 — base-image bump: toolchain move to Rust 1.100.1 (ANT-2064)
 
 - **The build base advanced to the 2026-12-22 bake**
