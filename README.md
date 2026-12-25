@@ -84,7 +84,7 @@ docker compose up -d
 (The `docker-compose.yml` also carries a `build:` fallback, so without the
 explicit pull a fresh clone would build the image from source; the pull
 keeps the quickstart on the pre-built image. Versioned tags such as
-`v0.13.13` are published alongside `latest` if you want to pin.)
+`v0.13.17` are published alongside `latest` if you want to pin.)
 
 * This runs the server with TLS on port 443 by default, a persistent `vreckan-data`
 bind mount, Docker-socket access for the app containers, and DRI/GPU device

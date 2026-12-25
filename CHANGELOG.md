@@ -46,6 +46,23 @@ record of what shipped in each release — see
   keeps standing (ANT-1040) — ad-hoc `docker run` dev sessions should
   keep passing `-e CARGO_BUILD_JOBS=4`.
 
+## 2026-12-22 — v0.13.16: ACME DNS-01 waits for TXT propagation before submitting the challenge (ANT-2078)
+
+- **DNS-01 issuance no longer submits the challenge before the CA can
+  see the TXT record.** The DNS-01 solver previously submitted the
+  challenge ~46 ms after creating the TXT record, so Let's Encrypt's
+  resolver often had not seen it yet and issuance failed. The solver
+  now enforces a 60-second minimum delay from record creation, then
+  polls authoritative and recursive resolvers (1.1.1.1 / 8.8.8.8, 5 s
+  interval, 300 s budget) until the record is visible before
+  submitting; TXT records are cleaned up afterwards. The wait degrades
+  to submitting anyway on observer errors, infrastructure-only
+  recursive failures, or budget exhaustion, so a dead public resolver
+  cannot stall issuance for the full budget. No settings knob — the
+  60 s floor and 300 s budget are production constants. Operator
+  impact: DNS-01 issuance takes at least ~60 s; no configuration
+  change is needed (PR #377).
+
 ## 2026-12-11 — v0.13.13: stop leaves no host residue — the ephemeral skeleton is staged at the server-side path (ANT-1728)
 
 - **Stopping a session no longer leaves residue in the host-side
