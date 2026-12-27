@@ -771,6 +771,30 @@ pub(crate) fn write_owner_only(path: &str, pem: &str) -> std::io::Result<()> {
     }
 }
 
+/// Write the best-effort on-disk cert mirror for `primary` under
+/// `{cert_dir}/live/{primary}` (certbot layout), creating the per-domain
+/// directory itself — not just its `live/` parent (ANT-2082: creating only
+/// the parent left `write_owner_only` failing with ENOENT on fresh hosts
+/// where the domain directory did not pre-exist). Returns
+/// `(cert_path, key_path)`.
+fn write_cert_mirror(
+    cert_dir: &str,
+    primary: &str,
+    cert_pem: &str,
+    key_pem: &str,
+) -> std::io::Result<(String, String)> {
+    let live = format!("{cert_dir}/live/{primary}");
+    std::fs::create_dir_all(&live)?;
+    let cert_path = format!("{live}/cert.pem");
+    let key_path = format!("{live}/privkey.pem");
+    // Both mirror files land 0600 through the same owner-only write as the
+    // account key (ANT-274); `privkey.pem` is the same key TLS serves, so it
+    // must not sit at the process umask.
+    write_owner_only(&cert_path, cert_pem)?;
+    write_owner_only(&key_path, key_pem)?;
+    Ok((cert_path, key_path))
+}
+
 /// Load the persisted ACME account key, or generate and persist a new one.
 /// Reusing the same key keeps the ACME account stable across restarts so we
 /// don't burn new-account rate limits.
@@ -968,24 +992,16 @@ pub async fn issue_certificate(args: &IssueArgs<'_>) -> AcmeIssueResult {
             let cert_pem = bundle.certificate_pem.clone();
             let key_pem = bundle.private_key_pem.clone();
             let primary = args.domains.first().cloned().unwrap_or_default();
-            let live = format!("{cert_dir}/live/{primary}");
             // Best-effort on-disk mirror (backward compat with the certbot
             // layout); the DB is authoritative, so a write failure is a
             // warning, not an issuance failure.
-            if let Some(parent) = std::path::Path::new(&live).parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let cert_path = format!("{live}/cert.pem");
-            let key_path = format!("{live}/privkey.pem");
-            // Both mirror files land 0600 through the same owner-only write as
-            // the account key (ANT-274); `privkey.pem` is the same key TLS
-            // serves, so it must not sit at the process umask.
-            let mirror = write_owner_only(&cert_path, &cert_pem)
-                .and_then(|()| write_owner_only(&key_path, &key_pem));
-            if let Err(e) = mirror {
-                warn!("best-effort cert mirror write failed (DB is authoritative): {e}");
-            } else {
-                log!("Certificate mirror written to {cert_path} (key {key_path}).");
+            match write_cert_mirror(&cert_dir, &primary, &cert_pem, &key_pem) {
+                Ok((cert_path, key_path)) => {
+                    log!("Certificate mirror written to {cert_path} (key {key_path}).");
+                }
+                Err(e) => {
+                    warn!("best-effort cert mirror write failed (DB is authoritative): {e}");
+                }
             }
             log!("Issuance completed for {}.", args.domains.join(", "));
             AcmeIssueResult {
@@ -1218,23 +1234,45 @@ mod tests {
     }
 
     #[test]
-    fn cert_mirror_files_land_0600() {
-        let dir = temp_acme_dir();
-        let live = format!("{}/live/example.com", dir.display());
-        std::fs::create_dir_all(&live).unwrap();
-        let cert_path = format!("{live}/cert.pem");
-        let key_path = format!("{live}/privkey.pem");
-        write_owner_only(&cert_path, "CERT-PEM").unwrap();
-        write_owner_only(&key_path, "KEY-PEM").unwrap();
+    fn cert_mirror_on_fresh_cert_dir_creates_domain_dir_and_lands_0600() {
+        // ANT-2082: neither `live/` nor the per-domain directory pre-exists
+        // (fresh host). The old code created only `live/`'s parent, so both
+        // writes failed with ENOENT. The helper must create the domain dir.
+        let base = temp_acme_dir();
+        let cert_dir = base.join("fresh").join("acme");
+        assert!(!cert_dir.exists());
+        let (cert_path, key_path) = write_cert_mirror(
+            cert_dir.to_str().unwrap(),
+            "example.com",
+            "CERT-PEM",
+            "KEY-PEM",
+        )
+        .unwrap();
+        assert_eq!(
+            cert_path,
+            format!("{}/live/example.com/cert.pem", cert_dir.display())
+        );
+        assert_eq!(
+            key_path,
+            format!("{}/live/example.com/privkey.pem", cert_dir.display())
+        );
+        assert_eq!(std::fs::read_to_string(&cert_path).unwrap(), "CERT-PEM");
+        assert_eq!(std::fs::read_to_string(&key_path).unwrap(), "KEY-PEM");
         assert_eq!(file_mode(std::path::Path::new(&cert_path)), 0o600);
         assert_eq!(file_mode(std::path::Path::new(&key_path)), 0o600);
         // Re-issuance overwrites both in place and keeps them 0600.
-        write_owner_only(&cert_path, "CERT-PEM-v2").unwrap();
-        write_owner_only(&key_path, "KEY-PEM-v2").unwrap();
+        write_cert_mirror(
+            cert_dir.to_str().unwrap(),
+            "example.com",
+            "CERT-PEM-v2",
+            "KEY-PEM-v2",
+        )
+        .unwrap();
         assert_eq!(std::fs::read_to_string(&cert_path).unwrap(), "CERT-PEM-v2");
+        assert_eq!(std::fs::read_to_string(&key_path).unwrap(), "KEY-PEM-v2");
         assert_eq!(file_mode(std::path::Path::new(&cert_path)), 0o600);
         assert_eq!(file_mode(std::path::Path::new(&key_path)), 0o600);
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     // --- ANT-2078: propagation wait, TXT cleanup, DNS-validation retry ---
