@@ -173,7 +173,10 @@ pub const DEFAULT_MIN_PROPAGATION_DELAY: Duration = Duration::from_secs(60);
 
 /// Default propagation policy: authoritative quorum `All`, at least one of
 /// 1.1.1.1 / 8.8.8.8 recursive, 5 s poll, 300 s budget measured from record
-/// creation (the 60 s floor above counts against the budget).
+/// creation (the 60 s floor above counts against the budget). The `All`
+/// quorum is computed per address by acmex, so `propagation_accepted`
+/// re-judges it per nameserver (ANT-2168: unreachable AAAA endpoints in
+/// IPv6-less containers must not veto a matched v4 address).
 pub fn default_propagation_policy() -> PropagationPolicyV2 {
     PropagationPolicyV2::from_config(
         Quorum::All,
@@ -185,26 +188,71 @@ pub fn default_propagation_policy() -> PropagationPolicyV2 {
     )
 }
 
-/// Whether a propagation report may proceed to challenge submit. Accepts a
-/// reached quorum, or — when the authoritative quorum is reached but every
-/// recursive answer is an infrastructure error (Timeout/ServFail, never a
-/// definitive NoData/NxDomain) — drops the recursive requirement: a dead
-/// public resolver must not stall issuance for the full budget.
+/// Whether a DNS query outcome is an infrastructure error (Timeout/ServFail)
+/// rather than a definitive answer (Matched/NoData/NxDomain).
+fn is_infra_error(outcome: &acmex::dns::propagation::QueryOutcome) -> bool {
+    matches!(
+        outcome.response_kind,
+        ResponseKind::Timeout | ResponseKind::ServFail
+    )
+}
+
+/// The nameserver an authoritative outcome belongs to. Hickory labels
+/// authoritative outcomes `"{ns}@{addr}:53"` (one outcome per resolved
+/// address); anything without `@` is its own group.
+fn authoritative_group(server: &str) -> &str {
+    server.split('@').next().unwrap_or(server)
+}
+
+/// Whether a propagation report may proceed to challenge submit.
+///
+/// Quorum is judged per nameserver, not per address: `lookup_ip` returns
+/// every A/AAAA address for an NS, and a container without an IPv6 route
+/// (the normal Docker bridge) can never answer the AAAA endpoints, so
+/// acmex's per-address `All` quorum (`report.quorum_reached`) is
+/// unreachable from inside the container even when the TXT is visible on
+/// every reachable address (ANT-2168). An NS counts as matched when any
+/// of its addresses matched; a definitive NoData/NxDomain from any
+/// address is a hard miss; infrastructure errors alone are soft.
+///
+/// Accepts when at least one NS matched, no NS gave a definitive miss,
+/// and the recursive quorum is reached — or, when the recursive quorum
+/// is not reached but every recursive answer is an infrastructure error,
+/// drops the recursive requirement: a dead public resolver must not
+/// stall issuance for the full budget.
 fn propagation_accepted(report: &PropagationReport) -> bool {
-    if report.quorum_reached {
-        return true;
-    }
     if report.authoritative.is_empty() && report.recursive.is_empty() {
         return true; // nothing to observe; caller logs and proceeds
     }
-    report.authoritative_quorum_reached
-        && !report.recursive.is_empty()
-        && report.recursive.iter().all(|o| {
-            matches!(
-                o.response_kind,
-                ResponseKind::Timeout | ResponseKind::ServFail
-            )
-        })
+    let mut groups: Vec<(&str, bool, bool)> = Vec::new(); // (ns, matched, definitive_miss)
+    for outcome in &report.authoritative {
+        let entry = match groups.iter_mut().find(|(ns, _, _)| *ns == authoritative_group(&outcome.server)) {
+            Some(entry) => entry,
+            None => {
+                groups.push((authoritative_group(&outcome.server), false, false));
+                groups.last_mut().unwrap()
+            }
+        };
+        if outcome.matched {
+            entry.1 = true;
+        } else if !is_infra_error(outcome) {
+            entry.2 = true;
+        }
+    }
+    let authoritative_ok = if groups.is_empty() {
+        // No authoritative evidence at all: fall back to recursive evidence.
+        report.recursive.iter().any(|o| o.matched)
+    } else {
+        groups.iter().any(|(_, matched, _)| *matched)
+            && !groups.iter().any(|(_, _, miss)| *miss)
+    };
+    if !authoritative_ok {
+        return false;
+    }
+    if report.recursive.is_empty() || report.recursive.iter().any(|o| o.matched) {
+        return true;
+    }
+    report.recursive.iter().all(is_infra_error)
 }
 
 /// Whether a DNS-validation failure is worth a fresh order. Only an
@@ -1430,6 +1478,28 @@ mod tests {
         assert_eq!(should_retry_dns_validation(&other, 0), None);
     }
 
+    #[tokio::test]
+    #[ignore = "live DNS probe: run with -- --ignored --nocapture inside a container"]
+    async fn live_observer_probe_example_com() {
+        let zone = HickoryZoneResolver::from_system().expect("from_system");
+        let observer = HickoryPropagationObserver::new(
+            Arc::new(zone),
+            default_propagation_policy(),
+        )
+        .expect("observer");
+        let report = observer
+            .observe(&ExpectedTxt {
+                provider_id: None,
+                record_name: "_acme-challenge.example.com".to_string(),
+                value_hash: txt_value_hash("probe-bogus-value"),
+            })
+            .await
+            .expect("observe");
+        println!("REPORT: {report:#?}");
+        assert!(!report.authoritative.is_empty(), "authoritative outcomes empty");
+        assert!(!report.recursive.is_empty(), "recursive outcomes empty");
+    }
+
     #[test]
     fn propagation_accepted_degrades_on_recursive_infra_errors_only() {
         let outcome = |matched: bool, kind: ResponseKind| acmex::dns::propagation::QueryOutcome {
@@ -1475,5 +1545,56 @@ mod tests {
         )));
         // Quorum reached: accept outright.
         assert!(propagation_accepted(&base(vec![], vec![], true, true)));
+    }
+
+    #[test]
+    fn propagation_accepted_judges_quorum_per_nameserver_not_per_address() {
+        // ANT-2168: lookup_ip returns A and AAAA for an anycast NS; a
+        // container without an IPv6 route always gets ServFail on the AAAA
+        // endpoints, so per-address `All` quorum is unreachable. One NS
+        // with a matched v4 address and a ServFail v6 address is matched.
+        let outcome = |server: &str, matched: bool, kind: ResponseKind| {
+            acmex::dns::propagation::QueryOutcome {
+                server: server.to_string(),
+                matched,
+                response_kind: kind,
+                ttl_secs: None,
+                error: None,
+            }
+        };
+        let report = |authoritative, recursive| PropagationReport {
+            record_name: "_acme-challenge.example.com".to_string(),
+            value_hash: "h".to_string(),
+            authoritative,
+            recursive,
+            authoritative_quorum_reached: false,
+            recursive_quorum_reached: false,
+            quorum_reached: false,
+        };
+        let v4 = outcome("hera.ns.cloudflare.com@172.64.32.162:53", true, ResponseKind::Matched);
+        let v6 = outcome(
+            "hera.ns.cloudflare.com@2606:4700:50::adf5:3aa2:53",
+            false,
+            ResponseKind::ServFail,
+        );
+        let rec_ok = outcome("1.1.1.1", true, ResponseKind::Matched);
+        let rec_miss = outcome("1.1.1.1", false, ResponseKind::NoData);
+        // v4 matched + v6 ServFail, recursive matched: accept.
+        assert!(propagation_accepted(&report(vec![v4.clone(), v6.clone()], vec![rec_ok.clone()])));
+        // Same authoritative, recursive definitive miss: keep polling.
+        assert!(!propagation_accepted(&report(vec![v4.clone(), v6.clone()], vec![rec_miss])));
+        // A second NS with a definitive miss blocks, even if one NS matched.
+        let other_miss = outcome("elliott.ns.cloudflare.com@172.64.35.228:53", false, ResponseKind::NoData);
+        assert!(!propagation_accepted(&report(vec![v4.clone(), other_miss], vec![rec_ok.clone()])));
+        // A second NS reachable only via unreachable v6 (all infra) does
+        // not block when another NS matched and recursive matched.
+        let other_v6 = outcome(
+            "elliott.ns.cloudflare.com@2a06:98c1:50::ac40:23e4:53",
+            false,
+            ResponseKind::ServFail,
+        );
+        assert!(propagation_accepted(&report(vec![v4, other_v6], vec![rec_ok.clone()])));
+        // No matched authoritative address at all: never accept.
+        assert!(!propagation_accepted(&report(vec![v6], vec![rec_ok])));
     }
 }
