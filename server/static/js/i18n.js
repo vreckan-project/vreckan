@@ -81,6 +81,7 @@ function makeT(dict) {
 
 function deepMerge(base, extra) {
   for (const k in extra) {
+    if (extra[k] === "") continue; // untranslated placeholder: keep English base
     if (extra[k] && typeof extra[k] === "object" && !Array.isArray(extra[k]) && base[k] && typeof base[k] === "object") {
       deepMerge(base[k], extra[k]);
     } else {
