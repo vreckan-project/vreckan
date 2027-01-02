@@ -78,4 +78,19 @@ RUN apk add --no-cache busybox=1.37.0-r35 busybox-binsh=1.37.0-r35 ssl_client=1.
 # conf.d only).
 COPY site/nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=site-build /src/_site/ /usr/share/nginx/html/
+# Run as the unprivileged nginx user (uid/gid 101 in nginx:alpine) instead
+# of root (ANT-2200). The base ships its log, cache, and pid directories
+# root-owned, so hand them to nginx first: nginx creates its temp dirs under
+# /var/cache/nginx, opens /var/log/nginx/{access,error}.log, and writes its
+# pid to /run/nginx.pid. The served content under /usr/share/nginx/html is
+# world-readable, so it needs no ownership change. Binding port 80 as a
+# non-root process works under Docker's default capability set
+# (NET_BIND_SERVICE); the entrypoint scripts degrade gracefully when run
+# unprivileged (they skip config rewrites they cannot write). The main
+# nginx.conf `user nginx;` directive is then a no-op warning, as the master
+# process already runs as nginx.
+RUN chown -R nginx:nginx /var/cache/nginx /var/log/nginx /run \
+    && touch /var/log/nginx/access.log /var/log/nginx/error.log \
+    && chown nginx:nginx /var/log/nginx/access.log /var/log/nginx/error.log
+USER nginx
 EXPOSE 80
