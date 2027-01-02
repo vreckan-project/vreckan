@@ -9,6 +9,44 @@ is committed normally in `vreckan`. The changelog is the authoritative
 record of what shipped in each release — see
 [`docs/release.md`](./docs/release.md) for the conventions.
 
+## 2026-12-28 — v0.13.20: DNS-01 propagation quorum judged per nameserver (ANT-2168)
+
+- **ACME DNS-01 issuance no longer burns the full 300 s propagation
+  budget on hosts without IPv6.** `lookup_ip` returns both A and AAAA
+  records for anycast nameservers, but containers without an IPv6 route
+  always ServFail on the AAAA endpoints, so the previous per-address
+  all-addresses quorum was unreachable from inside the container and
+  every renewal waited out the submit-anyway budget. The propagation
+  check now groups authoritative outcomes by nameserver: any matched
+  address counts for that nameserver, a definitive NoData/NxDomain
+  still blocks, and infrastructure errors alone are soft. Operator
+  impact: DNS-01 issuance completes as soon as the TXT record is
+  visible from each nameserver; no configuration change is needed
+  (PR #385).
+
+## 2026-12-28 — v0.13.19: empty i18n translations keep the English fallback (ANT-2161)
+
+- **A non-English locale no longer renders blank strings for
+  untranslated entries.** Untranslated locale entries ship as empty
+  strings in the translation dictionaries; the client-side merge
+  previously overwrote the English base with those empty values, so
+  any string a locale had not yet translated rendered as nothing.
+  Empty values are now skipped during the merge, keeping the English
+  base. Operator impact: no action needed; locales render English
+  where they have no translation yet (PR #384).
+
+## 2026-12-27 — v0.13.18: cert mirror works on fresh hosts (ANT-2082)
+
+- **ACME issuance no longer fails when the per-domain certificate
+  mirror directory does not exist yet.** The mirror write only created
+  the parent `live/` directory, so on a fresh host — where neither
+  `live/` nor the domain directory pre-existed — writing the mirrored
+  certificate failed with ENOENT. The mirror write now creates the
+  domain directory itself (`create_dir_all`), so first issuance and
+  re-issuance both land the files at mode `0600`. Operator impact:
+  no action needed; hosts that previously hit the failure need no
+  manual directory setup (PR #382).
+
 ## 2026-12-24 — base-image bump
 
 - **The build base advanced to the 2026-12-24 bake**
